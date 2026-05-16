@@ -15,7 +15,7 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const https = require("https");
-const { spawn, spawnSync } = require("child_process");
+const { spawnSync } = require("child_process");
 
 const ARCHIVE_EXTS = [".tar.xz", ".tar.gz", ".tgz", ".tar.bz2", ".zip"];
 const SKIP_ASSET_TOKENS = [
@@ -381,31 +381,18 @@ async function download(asset, tagDir, repo) {
 }
 
 function execServer(binPath, args) {
-  // Replace this Node process with the binary so there is exactly ONE
-  // process for the whole MCP session (no idle Node parent holding pipes).
-  // process.execve is POSIX-only (Node >= 22); fall back to spawn elsewhere.
-  if (process.platform !== "win32" && typeof process.execve === "function") {
-    try {
-      process.execve(binPath, [binPath, ...args], process.env);
-      return; // unreachable on success — image replaced
-    } catch (err) {
-      process.stderr.write(`mcp-bin: execve failed (${err.message}); spawning\n`);
-    }
+  // Replace this Node process with the binary: exactly ONE process for the
+  // whole MCP session, no idle Node parent. process.execve is POSIX-only and
+  // Node >= 22 (a hard requirement — there is intentionally no spawn
+  // fallback, so the single-process guarantee always holds).
+  if (typeof process.execve !== "function") {
+    die(
+      "process.execve unavailable — mcp-bin requires Node >= 22 on a " +
+        "POSIX OS (macOS/Linux); Windows is not supported",
+      1
+    );
   }
-  const child = spawn(binPath, args, { stdio: "inherit" });
-  const forwardSignal = (signal) => {
-    try {
-      child.kill(signal);
-    } catch {}
-  };
-  process.on("SIGINT", () => forwardSignal("SIGINT"));
-  process.on("SIGTERM", () => forwardSignal("SIGTERM"));
-  process.on("SIGHUP", () => forwardSignal("SIGHUP"));
-  child.on("error", (err) => die(`failed to start binary: ${err.message}`, 1));
-  child.on("exit", (code, signal) => {
-    if (signal) process.kill(process.pid, signal);
-    else process.exit(code == null ? 0 : code);
-  });
+  process.execve(binPath, [binPath, ...args], process.env);
 }
 
 // Split argv into mcp-bin options, the source, and server passthrough args.

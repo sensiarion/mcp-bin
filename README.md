@@ -12,7 +12,7 @@ npx mcp-bin <github release url | owner/repo[@tag]>
 
 ### Single process
 
-The launcher does **not** stay resident wrapping the server. On POSIX it uses `process.execve` (Node ≥ 22) to **replace its own image** with the server binary — same PID, no idle Node parent, zero added processes. (Windows / Node < 22 fall back to a thin spawn+forward.) With the `npx` form the only non-server process is npm's own `npx` supervisor, which is inherent to *any* `npx`-launched MCP; to drop that too, install the launcher (`npm i -g mcp-bin`) and use `"command": "mcp-bin"` instead of `npx`.
+The launcher does **not** stay resident wrapping the server. It uses `process.execve` (Node ≥ 22, POSIX) to **replace its own image** with the server binary — same PID, no idle Node parent, zero added processes. There is **no spawn fallback**: the single-process guarantee always holds, or the launcher exits with a clear error (Node < 22 / Windows are unsupported). With the `npx` form the only non-server process is npm's own `npx` supervisor, which is inherent to *any* `npx`-launched MCP; to drop that too, install the launcher (`npm i -g mcp-bin`) and use `"command": "mcp-bin"` instead of `npx`.
 
 ## Use in an MCP client
 
@@ -127,7 +127,7 @@ All other env vars are passed through to the launched binary untouched.
 
 ## Requirements
 
-- Node.js ≥ 22 — required for the single-process `process.execve` path (the core design goal). Only Node built-ins are used; zero dependencies. On Node 18–21 the code still runs via the spawn fallback (one extra resident Node process); Windows always uses that fallback since execve is POSIX-only.
+- **Node.js ≥ 22 on a POSIX OS (macOS/Linux)** — hard requirement. The single-process design relies on `process.execve`; there is no fallback, so Node < 22 or Windows exits with a clear error instead of silently degrading. Only Node built-ins are used; zero dependencies.
 - `tar` (and/or `unzip`) on `PATH` for archive assets
 
 ## Development
