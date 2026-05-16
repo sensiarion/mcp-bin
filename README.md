@@ -127,7 +127,7 @@ All other env vars are passed through to the launched binary untouched.
 
 ## Requirements
 
-- Node.js ≥ 18 (only Node built-ins are used — zero dependencies)
+- Node.js ≥ 22 — required for the single-process `process.execve` path (the core design goal). Only Node built-ins are used; zero dependencies. On Node 18–21 the code still runs via the spawn fallback (one extra resident Node process); Windows always uses that fallback since execve is POSIX-only.
 - `tar` (and/or `unzip`) on `PATH` for archive assets
 
 ## Development
