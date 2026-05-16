@@ -8,6 +8,10 @@ npx mcp-bin <github release url | owner/repo[@tag]>
 
 `npx` fetches this tiny launcher; the launcher downloads the release asset matching the host **OS/arch**, caches it under `~/.mcp-bin`, and `exec`s it with stdio inherited so it speaks MCP directly to the client. Subsequent runs reuse the cache (no network).
 
+### Single process
+
+The launcher does **not** stay resident wrapping the server. On POSIX it uses `process.execve` (Node ≥ 22) to **replace its own image** with the server binary — same PID, no idle Node parent, zero added processes. (Windows / Node < 22 fall back to a thin spawn+forward.) With the `npx` form the only non-server process is npm's own `npx` supervisor, which is inherent to *any* `npx`-launched MCP; to drop that too, install the launcher (`npm i -g mcp-bin`) and use `"command": "mcp-bin"` instead of `npx`.
+
 ## Use in an MCP client
 
 Instead of telling every user to install a binary and put it on `PATH`, point the MCP config at `mcp-bin`:

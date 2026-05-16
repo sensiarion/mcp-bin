@@ -294,6 +294,17 @@ async function download(asset, tagDir, repo) {
 }
 
 function exec(binPath, args) {
+  // Replace this Node process with the binary so there is exactly ONE
+  // process for the whole MCP session (no idle Node parent holding pipes).
+  // process.execve is POSIX-only (Node >= 22); fall back to spawn elsewhere.
+  if (process.platform !== "win32" && typeof process.execve === "function") {
+    try {
+      process.execve(binPath, [binPath, ...args], process.env);
+      return; // unreachable on success — image replaced
+    } catch (e) {
+      process.stderr.write(`mcp-bin: execve failed (${e.message}); spawning\n`);
+    }
+  }
   const child = spawn(binPath, args, { stdio: "inherit" });
   const fwd = (sig) => {
     try {
