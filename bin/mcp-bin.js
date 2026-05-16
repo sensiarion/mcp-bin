@@ -17,7 +17,6 @@ const path = require("path");
 const https = require("https");
 const { spawn, spawnSync } = require("child_process");
 
-const LATEST_TTL_MS = 6 * 60 * 60 * 1000; // re-check "latest" at most every 6h
 const ARCHIVE_EXTS = [".tar.xz", ".tar.gz", ".tgz", ".tar.bz2", ".zip"];
 const SKIP_ASSET = [
   ".sha256", ".sha512", ".sig", ".asc", ".pem", ".txt", ".md",
@@ -31,14 +30,37 @@ function die(msg, code) {
 
 function usage() {
   process.stderr.write(
-    "Usage: mcp-bin <github release url | owner/repo[@tag]> [-- args...]\n" +
+    "Usage:\n" +
+      "  mcp-bin [--ttl <dur>] <github release url | owner/repo[@tag]> [-- args...]\n" +
+      "  mcp-bin expire <url | owner/repo> [--all]\n" +
+      "\nDefault: once a release is cached it is reused forever (no update\n" +
+      "check, no network). Pass --ttl to re-check 'latest' after a duration,\n" +
+      "or run `mcp-bin expire` to force the next launch to re-resolve.\n" +
+      "\n--ttl <dur>   s/m/h/d suffix or bare seconds; 0 = always check.\n" +
+      "expire        clear the cached 'latest' pointer for a repo.\n" +
+      "  --all       also delete every cached binary version for that repo.\n" +
       "\nExamples:\n" +
       "  mcp-bin https://github.com/sensiarion/youtrack-mcp/releases/latest\n" +
-      "  mcp-bin sensiarion/youtrack-mcp\n" +
+      "  mcp-bin --ttl 24h sensiarion/youtrack-mcp\n" +
       "  mcp-bin sensiarion/youtrack-mcp@v0.1.2\n" +
+      "  mcp-bin expire sensiarion/youtrack-mcp --all\n" +
       "\nEnv: MCP_BIN_DIR (cache dir, default ~/.mcp-bin), " +
-      "GITHUB_TOKEN/GH_TOKEN (raise GitHub API rate limit).\n"
+      "MCP_BIN_TTL (default ttl), GITHUB_TOKEN/GH_TOKEN (GitHub API auth).\n"
   );
+}
+
+// Duration → ms. "" / null → null (never re-check). "0"/"always" → 0.
+function parseDuration(v) {
+  if (v == null || v === "") return null;
+  const s = String(v).trim().toLowerCase();
+  if (s === "always" || s === "0") return 0;
+  if (s === "never" || s === "off") return null;
+  const m = s.match(/^(\d+(?:\.\d+)?)\s*(ms|s|m|h|d)?$/);
+  if (!m) die(`bad duration '${v}' (use 30s, 10m, 6h, 1d, or seconds)`, 2);
+  const n = parseFloat(m[1]);
+  const mult =
+    { ms: 1, s: 1e3, m: 60e3, h: 3600e3, d: 86400e3 }[m[2] || "s"];
+  return Math.round(n * mult);
 }
 
 // owner/repo + optional pinned tag from any github URL or shorthand.
@@ -191,18 +213,24 @@ function readJsonSafe(p) {
   }
 }
 
-async function resolve(owner, repo, pinnedTag, repoDir) {
+async function resolve(owner, repo, pinnedTag, repoDir, ttlMs) {
   if (pinnedTag) {
+    // A pinned tag is immutable: cached copy is always authoritative.
     const cachedBin = binPathFor(repoDir, pinnedTag, repo);
     if (cachedBin) return { tag: pinnedTag, cachedBin };
-  } else {
-    const lf = path.join(repoDir, "latest.json");
-    const c = readJsonSafe(lf);
-    if (c && c.tag && Date.now() - (c.ts || 0) < LATEST_TTL_MS) {
+  } else if (ttlMs == null) {
+    // Default: no-update policy. Any cached version wins; never hit the
+    // network. `mcp-bin expire` (or --ttl) is the only way to move forward.
+    const newest = newestCached(repoDir, repo);
+    if (newest) return { tag: newest.tag, cachedBin: newest.bin };
+  } else if (ttlMs > 0) {
+    // Opt-in staleness: reuse the recorded 'latest' only while fresh.
+    const c = readJsonSafe(path.join(repoDir, "latest.json"));
+    if (c && c.tag && Date.now() - (c.ts || 0) < ttlMs) {
       const cachedBin = binPathFor(repoDir, c.tag, repo);
       if (cachedBin) return { tag: c.tag, cachedBin };
     }
-  }
+  } // ttlMs === 0 → always re-resolve via API below
   const api = pinnedTag
     ? `https://api.github.com/repos/${owner}/${repo}/releases/tags/${encodeURIComponent(pinnedTag)}`
     : `https://api.github.com/repos/${owner}/${repo}/releases/latest`;
@@ -257,6 +285,32 @@ function newestCached(repoDir, repo) {
 
 function sanitize(s) {
   return String(s).replace(/[^A-Za-z0-9._@+-]/g, "_");
+}
+
+function expire(owner, repo, repoDir, all) {
+  const removed = [];
+  const lf = path.join(repoDir, "latest.json");
+  if (fs.existsSync(lf)) {
+    fs.rmSync(lf);
+    removed.push("latest.json");
+  }
+  if (all) {
+    let ents = [];
+    try {
+      ents = fs.readdirSync(repoDir, { withFileTypes: true });
+    } catch {}
+    for (const e of ents) {
+      if (e.isDirectory()) {
+        fs.rmSync(path.join(repoDir, e.name), { recursive: true, force: true });
+        removed.push(e.name + "/");
+      }
+    }
+  }
+  process.stderr.write(
+    removed.length
+      ? `mcp-bin: expired ${owner}/${repo}: ${removed.join(", ")}\n`
+      : `mcp-bin: nothing cached for ${owner}/${repo}\n`
+  );
 }
 
 async function download(asset, tagDir, repo) {
@@ -321,21 +375,58 @@ function exec(binPath, args) {
   });
 }
 
+function cacheRootFor(owner, repo) {
+  const root = process.env.MCP_BIN_DIR || path.join(os.homedir(), ".mcp-bin");
+  return path.join(root, `${sanitize(owner)}-${sanitize(repo)}`);
+}
+
 async function main() {
-  const argv = process.argv.slice(2);
+  let argv = process.argv.slice(2);
   if (argv.length === 0 || argv[0] === "-h" || argv[0] === "--help") {
     usage();
     process.exit(argv.length === 0 ? 2 : 0);
   }
-  const source = argv[0];
-  let forward = argv.slice(1);
+
+  // Subcommand: expire <source> [--all]
+  if (argv[0] === "expire") {
+    const rest = argv.slice(1);
+    const all = rest.includes("--all");
+    const src = rest.find((a) => !a.startsWith("-"));
+    if (!src) die("expire requires a url or owner/repo", 2);
+    const { owner, repo } = parseSource(src);
+    expire(owner, repo, cacheRootFor(owner, repo), all);
+    process.exit(0);
+  }
+
+  // Options (before the source): --ttl <dur> | --ttl=<dur>
+  let ttlRaw = process.env.MCP_BIN_TTL || null;
+  const rest = [];
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--") {
+      rest.push(...argv.slice(i));
+      break;
+    }
+    if (a === "--ttl") {
+      ttlRaw = argv[++i];
+      if (ttlRaw == null) die("--ttl requires a value", 2);
+    } else if (a.startsWith("--ttl=")) {
+      ttlRaw = a.slice(6);
+    } else {
+      rest.push(...argv.slice(i));
+      break;
+    }
+  }
+  const source = rest[0];
+  if (!source) die("missing <source> (github url or owner/repo)", 2);
+  let forward = rest.slice(1);
   if (forward[0] === "--") forward = forward.slice(1);
+  const ttlMs = parseDuration(ttlRaw);
 
   const { owner, repo, tag } = parseSource(source);
-  const cacheRoot = process.env.MCP_BIN_DIR || path.join(os.homedir(), ".mcp-bin");
-  const repoDir = path.join(cacheRoot, `${sanitize(owner)}-${sanitize(repo)}`);
+  const repoDir = cacheRootFor(owner, repo);
 
-  const r = await resolve(owner, repo, tag, repoDir);
+  const r = await resolve(owner, repo, tag, repoDir, ttlMs);
   let binPath = r.cachedBin;
   if (!binPath) {
     if (!r.assets) die("no assets to download for resolved release", 1);
