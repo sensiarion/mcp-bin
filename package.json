@@ -1,0 +1,27 @@
+{
+  "name": "mcp-bin",
+  "version": "0.1.0",
+  "description": "Run a prebuilt MCP server binary straight from its GitHub releases — npx fetches the arch-matched asset, caches it in ~/.mcp-bin, and execs it. Zero config.",
+  "bin": {
+    "mcp-bin": "bin/mcp-bin.js"
+  },
+  "files": [
+    "bin/"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "launcher",
+    "github-releases",
+    "npx"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/sensiarion/mcp-bin"
+  },
+  "license": "MIT",
+  "author": "sensiarion"
+}
