@@ -461,4 +461,16 @@ async function main() {
   execServer(binPath, forward);
 }
 
-main().catch((err) => die(err && err.message ? err.message : String(err), 1));
+if (require.main === module) {
+  main().catch((err) => die(err && err.message ? err.message : String(err), 1));
+}
+
+module.exports = {
+  parseDuration,
+  parseSource,
+  sanitize,
+  platformTokens,
+  pickAsset,
+  parseArgs,
+  cacheRootFor,
+};

@@ -29,8 +29,8 @@ jobs:
             exit 1
           fi
 
-      - name: Sanity check CLI
-        run: node -c bin/mcp-bin.js && node bin/mcp-bin.js --help
+      - name: Test
+        run: node -c bin/mcp-bin.js && node --test
 
       - name: Publish to npm
         run: npm publish --provenance --access public

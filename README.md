@@ -137,8 +137,11 @@ Single file, no deps, no build. Run it straight from source:
 ```sh
 node bin/mcp-bin.js sensiarion/youtrack-mcp
 node -c bin/mcp-bin.js          # syntax check
+node --test                     # test suite (Node built-in runner, no deps)
 MCP_BIN_DIR=$(mktemp -d) node bin/mcp-bin.js OWNER/REPO   # isolated cache for testing
 ```
+
+Tests (`test/*.test.js`) are unit (pure helpers) + offline CLI integration — no network. CI (`.github/workflows/ci.yml`) runs them on Node 18/20/22 × Linux/macOS for every push & PR; the publish workflow re-runs them before `npm publish`.
 
 ### Release (publish to npm)
 
