@@ -45,46 +45,113 @@ test("parseDuration: units", () => {
   assert.equal(mb.parseDuration(" 24H "), 86_400_000);
 });
 
+// ---------- unit: detectProvider ----------
+
+test("detectProvider: github.com → github", () => {
+  assert.equal(mb.detectProvider("github.com"), "github");
+  assert.equal(mb.detectProvider("GITHUB.COM"), "github");
+});
+
+test("detectProvider: anything else → gitlab", () => {
+  assert.equal(mb.detectProvider("gitlab.com"), "gitlab");
+  assert.equal(mb.detectProvider("gitlab.example.com"), "gitlab");
+  assert.equal(mb.detectProvider("gitlab.uriit.ru"), "gitlab");
+  assert.equal(mb.detectProvider("code.example.org"), "gitlab");
+});
+
 // ---------- unit: parseSource ----------
 
-test("parseSource: shorthand owner/repo[@tag]", () => {
+test("parseSource: shorthand owner/repo[@tag] → github", () => {
   assert.deepEqual(mb.parseSource("sensiarion/youtrack-mcp"), {
     owner: "sensiarion",
     repo: "youtrack-mcp",
     tag: null,
+    host: "github.com",
+    provider: "github",
   });
   assert.deepEqual(mb.parseSource("sensiarion/youtrack-mcp@v0.1.2"), {
     owner: "sensiarion",
     repo: "youtrack-mcp",
     tag: "v0.1.2",
+    host: "github.com",
+    provider: "github",
   });
 });
 
-test("parseSource: url forms", () => {
+test("parseSource: github url forms", () => {
+  assert.deepEqual(mb.parseSource("https://github.com/o/r/releases/latest"), {
+    owner: "o", repo: "r", tag: null, host: "github.com", provider: "github",
+  });
+  assert.deepEqual(mb.parseSource("https://github.com/o/r/releases/tag/v1.2.3"), {
+    owner: "o", repo: "r", tag: "v1.2.3", host: "github.com", provider: "github",
+  });
   assert.deepEqual(
-    mb.parseSource("https://github.com/o/r/releases/latest"),
-    { owner: "o", repo: "r", tag: null }
-  );
-  assert.deepEqual(
-    mb.parseSource("https://github.com/o/r/releases/tag/v1.2.3"),
-    { owner: "o", repo: "r", tag: "v1.2.3" }
-  );
-  assert.deepEqual(
-    mb.parseSource(
-      "https://github.com/o/r/releases/download/v9/r-x86_64-unknown-linux-gnu.tar.xz"
-    ),
-    { owner: "o", repo: "r", tag: "v9" }
+    mb.parseSource("https://github.com/o/r/releases/download/v9/r-x86_64-unknown-linux-gnu.tar.xz"),
+    { owner: "o", repo: "r", tag: "v9", host: "github.com", provider: "github" }
   );
   assert.deepEqual(mb.parseSource("https://github.com/o/r.git"), {
-    owner: "o",
-    repo: "r",
-    tag: null,
+    owner: "o", repo: "r", tag: null, host: "github.com", provider: "github",
   });
   // /releases/latest must NOT be read as a pinned tag
-  assert.equal(
-    mb.parseSource("https://github.com/o/r/releases/latest").tag,
-    null
+  assert.equal(mb.parseSource("https://github.com/o/r/releases/latest").tag, null);
+});
+
+test("parseSource: gitlab https url forms", () => {
+  assert.deepEqual(mb.parseSource("https://gitlab.com/myorg/mytool/releases/latest"), {
+    owner: "myorg", repo: "mytool", tag: null, host: "gitlab.com", provider: "gitlab",
+  });
+  assert.deepEqual(
+    mb.parseSource("https://gitlab.com/myorg/mytool/-/releases/v2.0.0"),
+    { owner: "myorg", repo: "mytool", tag: "v2.0.0", host: "gitlab.com", provider: "gitlab" }
   );
+  assert.deepEqual(
+    mb.parseSource("https://gitlab.example.com/org/tool/-/releases/v1.0.0"),
+    { owner: "org", repo: "tool", tag: "v1.0.0", host: "gitlab.example.com", provider: "gitlab" }
+  );
+  // self-hosted, latest (no tag)
+  assert.deepEqual(
+    mb.parseSource("https://gitlab.uriit.ru/org/tool/releases/latest"),
+    { owner: "org", repo: "tool", tag: null, host: "gitlab.uriit.ru", provider: "gitlab" }
+  );
+});
+
+test("parseSource: SSH git@ urls", () => {
+  assert.deepEqual(mb.parseSource("git@github.com:owner/repo.git"), {
+    owner: "owner", repo: "repo", tag: null, host: "github.com", provider: "github",
+  });
+  assert.deepEqual(mb.parseSource("git@github.com:owner/repo.git@v1.2.3"), {
+    owner: "owner", repo: "repo", tag: "v1.2.3", host: "github.com", provider: "github",
+  });
+  assert.deepEqual(mb.parseSource("git@gitlab.example.com:org/tool.git"), {
+    owner: "org", repo: "tool", tag: null, host: "gitlab.example.com", provider: "gitlab",
+  });
+  assert.deepEqual(mb.parseSource("git@gitlab.uriit.ru:org/tool@v0.3.1"), {
+    owner: "org", repo: "tool", tag: "v0.3.1", host: "gitlab.uriit.ru", provider: "gitlab",
+  });
+  // ssh:// scheme
+  assert.deepEqual(mb.parseSource("ssh://git@gitlab.com/org/tool.git"), {
+    owner: "org", repo: "tool", tag: null, host: "gitlab.com", provider: "gitlab",
+  });
+});
+
+// ---------- unit: gitCredential ----------
+
+test("gitCredential: returns null for unknown host (no credentials stored)", () => {
+  // A random UUID hostname will never have credentials in any git store.
+  const result = mb.gitCredential("no-such-host-7f3a9.invalid");
+  assert.equal(result, null);
+});
+
+test("gitCredential: returns { username, password } shape or null", () => {
+  // We can't guarantee credentials exist in CI, but the return type must be
+  // either null or an object with string username and password fields.
+  const result = mb.gitCredential("github.com");
+  if (result !== null) {
+    assert.equal(typeof result.username, "string");
+    assert.equal(typeof result.password, "string");
+    assert.ok(result.username.length > 0);
+    assert.ok(result.password.length > 0);
+  }
 });
 
 // ---------- unit: sanitize ----------
@@ -114,7 +181,84 @@ test("pickAsset: matches host, skips checksums/installers, prefers shortest", ()
     { name: "source.tar.gz", browser_download_url: "u5" },
   ];
   const picked = mb.pickAsset(assets);
-  assert.equal(picked.name, hostName); // shortest matching, not the .sha256 or variant
+  assert.equal(picked.name, hostName);
+});
+
+// ---------- unit: pickChecksum ----------
+
+test("pickChecksum: per-asset .sha256 sidecar (cargo-dist default)", () => {
+  const assets = [
+    { name: "tool-x86_64-linux.tar.xz", browser_download_url: "u1" },
+    { name: "tool-x86_64-linux.tar.xz.sha256", browser_download_url: "u2" },
+  ];
+  const r = mb.pickChecksum(assets, "tool-x86_64-linux.tar.xz");
+  assert.equal(r.asset.name, "tool-x86_64-linux.tar.xz.sha256");
+  assert.equal(r.algo, "sha256");
+});
+
+test("pickChecksum: .sha512 sidecar → sha512 algo", () => {
+  const assets = [
+    { name: "tool.tar.gz", browser_download_url: "u1" },
+    { name: "tool.tar.gz.sha512", browser_download_url: "u2" },
+  ];
+  const r = mb.pickChecksum(assets, "tool.tar.gz");
+  assert.equal(r.algo, "sha512");
+});
+
+test("pickChecksum: combined SHA256SUMS / checksums.txt", () => {
+  assert.equal(
+    mb.pickChecksum(
+      [{ name: "t.tar.xz" }, { name: "SHA256SUMS" }],
+      "t.tar.xz"
+    ).asset.name,
+    "SHA256SUMS"
+  );
+  assert.equal(
+    mb.pickChecksum(
+      [{ name: "t.tar.xz" }, { name: "checksums.txt" }],
+      "t.tar.xz"
+    ).algo,
+    "sha256"
+  );
+});
+
+test("pickChecksum: none published → null", () => {
+  assert.equal(
+    mb.pickChecksum([{ name: "t.tar.xz" }, { name: "t.tar.xz.sig" }], "t.tar.xz"),
+    null
+  );
+});
+
+// ---------- unit: parseDigest ----------
+
+const HEX = "a".repeat(64);
+const HEX2 = "b".repeat(64);
+
+test("parseDigest: bare digest (sidecar, no filename column)", () => {
+  assert.equal(mb.parseDigest(`${HEX}\n`, "tool.tar.xz"), HEX);
+});
+
+test("parseDigest: sha256sum '<hex>  <file>' form", () => {
+  assert.equal(mb.parseDigest(`${HEX}  tool.tar.xz\n`, "tool.tar.xz"), HEX);
+  // binary-mode marker `*name`
+  assert.equal(mb.parseDigest(`${HEX} *tool.tar.xz`, "tool.tar.xz"), HEX);
+});
+
+test("parseDigest: combined list picks the matching line", () => {
+  const body = `${HEX}  other.tar.xz\n${HEX2}  tool.tar.xz\n`;
+  assert.equal(mb.parseDigest(body, "tool.tar.xz"), HEX2);
+});
+
+test("parseDigest: digest is returned lowercased", () => {
+  assert.equal(
+    mb.parseDigest(`${"A".repeat(64)}  tool.tar.xz`, "tool.tar.xz"),
+    "a".repeat(64)
+  );
+});
+
+test("parseDigest: no entry for the asset → null", () => {
+  assert.equal(mb.parseDigest(`${HEX}  somethingelse.tar.xz\n`, "tool.tar.xz"), null);
+  assert.equal(mb.parseDigest("not a checksum file", "tool.tar.xz"), null);
 });
 
 // ---------- unit: parseArgs ----------
@@ -138,13 +282,14 @@ test("parseArgs: MCP_BIN_TTL env is the default ttl", () => {
   process.env.MCP_BIN_TTL = "12h";
   try {
     assert.equal(mb.parseArgs(["o/r"]).ttlMs, 43_200_000);
-    // explicit flag overrides env
     assert.equal(mb.parseArgs(["--ttl", "1h", "o/r"]).ttlMs, 3_600_000);
   } finally {
     if (prev == null) delete process.env.MCP_BIN_TTL;
     else process.env.MCP_BIN_TTL = prev;
   }
 });
+
+// ---------- unit: cacheRootFor ----------
 
 test("cacheRootFor: honors MCP_BIN_DIR", () => {
   const prev = process.env.MCP_BIN_DIR;
@@ -154,6 +299,33 @@ test("cacheRootFor: honors MCP_BIN_DIR", () => {
       mb.cacheRootFor("Some/One", "re po"),
       path.join("/tmp/xcache", "Some_One-re_po")
     );
+  } finally {
+    if (prev == null) delete process.env.MCP_BIN_DIR;
+    else process.env.MCP_BIN_DIR = prev;
+  }
+});
+
+test("cacheRootFor: github.com has no host prefix (backward-compat)", () => {
+  const prev = process.env.MCP_BIN_DIR;
+  process.env.MCP_BIN_DIR = "/tmp/xcache";
+  try {
+    const p = mb.cacheRootFor("owner", "repo", "github.com");
+    assert.equal(p, path.join("/tmp/xcache", "owner-repo"));
+    assert.ok(!p.includes("github"));
+  } finally {
+    if (prev == null) delete process.env.MCP_BIN_DIR;
+    else process.env.MCP_BIN_DIR = prev;
+  }
+});
+
+test("cacheRootFor: non-github host gets prefix, isolating caches", () => {
+  const prev = process.env.MCP_BIN_DIR;
+  process.env.MCP_BIN_DIR = "/tmp/xcache";
+  try {
+    const gl = mb.cacheRootFor("org", "tool", "gitlab.example.com");
+    const gh = mb.cacheRootFor("org", "tool", "github.com");
+    assert.ok(gl.includes("gitlab.example.com") || gl.includes("gitlab_example_com"));
+    assert.notEqual(gl, gh);
   } finally {
     if (prev == null) delete process.env.MCP_BIN_DIR;
     else process.env.MCP_BIN_DIR = prev;
@@ -214,6 +386,26 @@ test("cli: expire --all purges cached version dirs", () => {
   }
 });
 
+test("cli: expire gitlab url uses host-prefixed cache dir", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mb-test-"));
+  try {
+    // Seed a GitLab-style cache dir
+    const glDir = path.join(dir, "gitlab.example.com--org-tool");
+    fs.mkdirSync(glDir, { recursive: true });
+    fs.writeFileSync(path.join(glDir, "latest.json"), "{}");
+
+    const r = runCli(
+      ["expire", "https://gitlab.example.com/org/tool"],
+      { env: { MCP_BIN_DIR: dir } }
+    );
+    assert.equal(r.status, 0);
+    assert.match(r.stderr, /expired/);
+    assert.equal(fs.existsSync(path.join(glDir, "latest.json")), false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 // Regression: env from the MCP config must reach the launched server.
 // A pinned, pre-seeded fake "binary" avoids any network.
 test("cli: config env is passed through to the launched binary", { skip: process.platform === "win32" }, () => {
@@ -233,6 +425,56 @@ test("cli: config env is passed through to the launched binary", { skip: process
     });
     assert.equal(r.status, 0);
     assert.match(r.stderr, /SAW=hello-from-config/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// GitLab: cached binary served from host-prefixed dir.
+test("cli: gitlab cached binary is found and exec'd", { skip: process.platform === "win32" }, () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mb-test-"));
+  try {
+    const repoDir = path.join(dir, "gitlab.example.com--org-tool");
+    const tagDir = path.join(repoDir, "v1.0.0");
+    fs.mkdirSync(tagDir, { recursive: true });
+    const fake = path.join(tagDir, "tool");
+    fs.writeFileSync(fake, '#!/bin/sh\necho "GITLAB_OK" >&2\n');
+    fs.chmodSync(fake, 0o755);
+    fs.writeFileSync(
+      path.join(tagDir, ".bin.json"),
+      JSON.stringify({ bin: "tool", asset: "tool.tar.gz" })
+    );
+    const r = runCli(
+      ["https://gitlab.example.com/org/tool/-/releases/v1.0.0"],
+      { env: { MCP_BIN_DIR: dir } }
+    );
+    assert.equal(r.status, 0);
+    assert.match(r.stderr, /GITLAB_OK/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// SSH URL: cached binary resolved the same as HTTPS for the same provider/host.
+test("cli: ssh git@ url resolves cache same as https for gitlab", { skip: process.platform === "win32" }, () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mb-test-"));
+  try {
+    const repoDir = path.join(dir, "gitlab.example.com--org-tool");
+    const tagDir = path.join(repoDir, "v2.0.0");
+    fs.mkdirSync(tagDir, { recursive: true });
+    const fake = path.join(tagDir, "tool");
+    fs.writeFileSync(fake, '#!/bin/sh\necho "SSH_OK" >&2\n');
+    fs.chmodSync(fake, 0o755);
+    fs.writeFileSync(
+      path.join(tagDir, ".bin.json"),
+      JSON.stringify({ bin: "tool", asset: "tool.tar.gz" })
+    );
+    const r = runCli(
+      ["git@gitlab.example.com:org/tool@v2.0.0"],
+      { env: { MCP_BIN_DIR: dir } }
+    );
+    assert.equal(r.status, 0);
+    assert.match(r.stderr, /SSH_OK/);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

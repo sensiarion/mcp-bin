@@ -2,19 +2,24 @@
 "use strict";
 
 /*
- * mcp-bin — run a prebuilt MCP server binary from its GitHub releases.
+ * mcp-bin — run a prebuilt MCP server binary from its GitHub/GitLab releases.
  *
- *   npx mcp-bin <github release url | owner/repo[@tag]> [-- args...]
+ *   npx mcp-bin <release url | owner/repo[@tag]> [-- args...]
  *
  * Resolves the release asset matching the host OS/arch, caches it under
  * ~/.mcp-bin (override: MCP_BIN_DIR), and execs it with stdio inherited so it
  * speaks MCP directly to the client. No global install, no config.
+ *
+ * Private GitHub/GitLab (incl. self-hosted) work with no extra setup: the
+ * launcher reuses git's saved credentials, so if `git clone` works, so does
+ * this. SSH git@host:owner/repo URLs are accepted as input.
  */
 
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const https = require("https");
+const crypto = require("crypto");
 const { spawnSync } = require("child_process");
 
 const ARCHIVE_EXTS = [".tar.xz", ".tar.gz", ".tgz", ".tar.bz2", ".zip"];
@@ -34,12 +39,17 @@ function die(message, exitCode) {
 function usage() {
   process.stderr.write(
     "Usage:\n" +
-      "  mcp-bin [--ttl <dur>] <github release url | owner/repo[@tag]> [-- args...]\n" +
+      "  mcp-bin [--ttl <dur>] <release url | owner/repo[@tag]> [-- args...]\n" +
       "  mcp-bin expire <url | owner/repo> [--all]\n" +
+      "\nGitHub and GitLab, public or private (incl. self-hosted). Private repos\n" +
+      "need no setup: if `git clone` works for the repo, so does mcp-bin.\n" +
       "\nDefault: once a release is cached it is reused forever (no update\n" +
       "check, no network). Pass --ttl to re-check 'latest' after a duration,\n" +
       "or run `mcp-bin expire` to force the next launch to re-resolve.\n" +
+      "\nA download is verified against its sha256/sha512 release asset when\n" +
+      "one is published (cargo-dist ships these by default).\n" +
       "\n--ttl <dur>   s/m/h/d suffix or bare seconds; 0 = always check.\n" +
+      "              e.g. 30s, 10m, 6h, 1d, 7d; unset = never re-check.\n" +
       "expire        clear the cached 'latest' pointer for a repo.\n" +
       "  --all       also delete every cached binary version for that repo.\n" +
       "\nExamples:\n" +
@@ -47,8 +57,9 @@ function usage() {
       "  mcp-bin --ttl 24h sensiarion/youtrack-mcp\n" +
       "  mcp-bin sensiarion/youtrack-mcp@v0.1.2\n" +
       "  mcp-bin expire sensiarion/youtrack-mcp --all\n" +
-      "\nEnv: MCP_BIN_DIR (cache dir, default ~/.mcp-bin), " +
-      "MCP_BIN_TTL (default ttl), GITHUB_TOKEN/GH_TOKEN (GitHub API auth).\n"
+      "  mcp-bin https://gitlab.example.com/org/tool/-/releases/latest\n" +
+      "  mcp-bin git@gitlab.example.com:org/tool@v1.0.0\n" +
+      "\nEnv: MCP_BIN_DIR (cache dir, default ~/.mcp-bin), MCP_BIN_TTL (default ttl).\n"
   );
 }
 
@@ -64,26 +75,59 @@ function parseDuration(value) {
   return Math.round(amount * DURATION_UNIT_MS[match[2] || "s"]);
 }
 
-// owner/repo + optional pinned tag from any github URL or shorthand.
+// 'github' for github.com; 'gitlab' for everything else.
+function detectProvider(host) {
+  const h = host.toLowerCase();
+  if (h === "github.com" || h.endsWith(".github.com")) return "github";
+  return "gitlab";
+}
+
+// owner/repo + optional pinned tag from any supported URL or shorthand.
 function parseSource(source) {
-  const urlMatch = source.match(
-    /github\.com[/:]+([^/]+)\/([^/#?]+?)(?:\.git)?(?:[/#?]|$)/i
+  // SSH URL: git@host:owner/repo.git[@tag]  or  ssh://git@host/owner/repo.git
+  const sshMatch = source.match(
+    /^(?:ssh:\/\/)?git@([^:/]+)[:/]+([^/]+)\/([^/@]+?)(?:\.git)?(?:@([^/]+))?$/
   );
-  if (urlMatch) {
-    const [, owner, repo] = urlMatch;
+  if (sshMatch) {
+    const [, host, owner, repo, tag] = sshMatch;
+    return { owner, repo, tag: tag || null, host, provider: detectProvider(host) };
+  }
+
+  // HTTPS URL with a recognisable domain (contains a dot in the first segment)
+  const httpsMatch = source.match(
+    /^(?:https?:\/\/)?([a-zA-Z0-9][a-zA-Z0-9.-]*\.[a-zA-Z]{2,})\/([^/]+)\/([^/#?]+?)(?:\.git)?(?:[/#?]|$)/i
+  );
+  if (httpsMatch) {
+    const [, host, owner, repo] = httpsMatch;
+    const provider = detectProvider(host);
     let tag = null;
     const tagMatch =
-      source.match(/\/releases\/tag\/([^/#?]+)/i) ||
-      source.match(/\/releases\/download\/([^/]+)\//i);
+      provider === "github"
+        ? source.match(/\/releases\/tag\/([^/#?]+)/i) ||
+          source.match(/\/releases\/download\/([^/]+)\//i)
+        : source.match(/\/-\/releases\/([^/#?]+)/i) ||
+          source.match(/\/releases\/([^/#?]+)/i);
     const isLatest = /\/releases\/latest(\/|$|\?)/i.test(source);
     if (tagMatch && !isLatest) tag = decodeURIComponent(tagMatch[1]);
-    return { owner, repo, tag };
+    return { owner, repo, tag, host, provider };
   }
+
+  // Shorthand  owner/repo[@tag]  — always GitHub
   const shorthand = source.match(/^([^/\s]+)\/([^/@\s]+)(?:@(.+))?$/);
   if (!shorthand) {
-    die(`cannot parse source '${source}' (expected github url or owner/repo)`, 2);
+    die(
+      `cannot parse source '${source}' ` +
+        "(expected github url, gitlab url, git@ url, or owner/repo)",
+      2
+    );
   }
-  return { owner: shorthand[1], repo: shorthand[2], tag: shorthand[3] || null };
+  return {
+    owner: shorthand[1],
+    repo: shorthand[2],
+    tag: shorthand[3] || null,
+    host: "github.com",
+    provider: "github",
+  };
 }
 
 function httpGet(url, headers, redirectsLeft = MAX_REDIRECTS) {
@@ -113,10 +157,42 @@ function httpGet(url, headers, redirectsLeft = MAX_REDIRECTS) {
   });
 }
 
-async function httpJson(url) {
-  const headers = { Accept: "application/vnd.github+json" };
-  const token = process.env.GITHUB_TOKEN || process.env.GH_TOKEN;
-  if (token) headers.Authorization = `Bearer ${token}`;
+// git's own saved credential for a host (so private repos need no extra setup).
+// Short timeout so a misconfigured helper can't block the launch. Memoized:
+// one launch hits the API then the asset download for the same host.
+const credentialCache = new Map();
+function gitCredential(host) {
+  if (credentialCache.has(host)) return credentialCache.get(host);
+  const result = spawnSync("git", ["credential", "fill"], {
+    input: `protocol=https\nhost=${host}\n\n`,
+    encoding: "utf8",
+    stdio: ["pipe", "pipe", "ignore"],
+    timeout: 2000,
+  });
+  let cred = null;
+  if (!result.error && result.status === 0 && result.stdout) {
+    const map = {};
+    for (const line of result.stdout.split("\n")) {
+      const eq = line.indexOf("=");
+      if (eq > 0) map[line.slice(0, eq)] = line.slice(eq + 1).trim();
+    }
+    if (map.username && map.password) {
+      cred = { username: map.username, password: map.password };
+    }
+  }
+  credentialCache.set(host, cred);
+  return cred;
+}
+
+function authHeader(host) {
+  const cred = gitCredential(host);
+  if (!cred) return {};
+  const encoded = Buffer.from(`${cred.username}:${cred.password}`).toString("base64");
+  return { Authorization: `Basic ${encoded}` };
+}
+
+async function httpJson(url, host) {
+  const headers = { Accept: "application/json", ...authHeader(host) };
   const response = await httpGet(url, headers);
   const chunks = [];
   for await (const chunk of response) chunks.push(chunk);
@@ -165,6 +241,56 @@ function pickAsset(assets) {
   // Shortest name = most specific match (e.g. no extra variant suffix).
   matching.sort((a, b) => a.name.length - b.name.length);
   return matching[0];
+}
+
+// Find the checksum asset that covers `assetName`: a per-asset sidecar
+// (<asset>.sha256 / .sha512, the cargo-dist default) or a combined sums file
+// (SHA256SUMS, checksums.txt). Returns { asset, algo } or null when none ship.
+function pickChecksum(assets, assetName) {
+  const lower = assetName.toLowerCase();
+  const algoOf = (n) => (/512/.test(n) ? "sha512" : "sha256");
+
+  const sidecar = assets.find((a) => {
+    const n = a.name.toLowerCase();
+    return n === `${lower}.sha256` || n === `${lower}.sha512`;
+  });
+  if (sidecar) return { asset: sidecar, algo: algoOf(sidecar.name) };
+
+  const combined = assets.find((a) =>
+    /^(.*[-_.])?(sha(256|512)sums?|checksums?)(\.txt)?$/i.test(a.name)
+  );
+  if (combined) return { asset: combined, algo: algoOf(combined.name) };
+
+  return null;
+}
+
+// Pull the expected hex digest for `assetName` out of a checksum file body.
+// Handles a bare digest, the `sha256sum` "<hex>  <file>" form, and a combined
+// list with many lines. Returns lowercase hex or null.
+function parseDigest(text, assetName) {
+  const base = assetName.toLowerCase();
+  const isHex = (s) => /^[0-9a-f]{32,128}$/i.test(s);
+  const lines = text
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  // Single bare digest (a per-asset sidecar with no filename column).
+  if (lines.length === 1) {
+    const only = lines[0].split(/\s+/);
+    if (only.length === 1 && isHex(only[0])) return only[0].toLowerCase();
+  }
+
+  for (const line of lines) {
+    const parts = line.split(/\s+/);
+    if (parts.length < 2) continue;
+    const hex = parts.find(isHex);
+    if (!hex) continue;
+    // `*name` (binary mode) or bare `name`; match by basename.
+    const named = parts.some((p) => p.replace(/^\*/, "").toLowerCase().endsWith(base));
+    if (named) return hex.toLowerCase();
+  }
+  return null;
 }
 
 function runQuiet(command, args) {
@@ -232,9 +358,11 @@ function sanitize(value) {
   return String(value).replace(/[^A-Za-z0-9._@+-]/g, "_");
 }
 
-function cacheRootFor(owner, repo) {
+// github.com gets no host prefix to stay backward-compatible with existing caches.
+function cacheRootFor(owner, repo, host = "github.com") {
   const root = process.env.MCP_BIN_DIR || path.join(os.homedir(), ".mcp-bin");
-  return path.join(root, `${sanitize(owner)}-${sanitize(repo)}`);
+  const hostPrefix = host === "github.com" ? "" : `${sanitize(host)}--`;
+  return path.join(root, `${hostPrefix}${sanitize(owner)}-${sanitize(repo)}`);
 }
 
 // Cached binary path for a specific tag, or null if not present.
@@ -267,18 +395,24 @@ function newestCached(repoDir, repo) {
   return null;
 }
 
-async function resolveRelease(owner, repo, pinnedTag, repoDir, ttlMs) {
+async function resolveRelease(
+  owner,
+  repo,
+  pinnedTag,
+  repoDir,
+  ttlMs,
+  provider = "github",
+  host = "github.com"
+) {
   if (pinnedTag) {
-    // A pinned tag is immutable: cached copy is always authoritative.
+    // A pinned tag is immutable: a cached copy is always authoritative.
     const cachedBin = binPathForTag(repoDir, pinnedTag, repo);
     if (cachedBin) return { tag: pinnedTag, cachedBin };
   } else if (ttlMs == null) {
-    // Default no-update policy: any cached version wins, never hit the
-    // network. `mcp-bin expire` (or --ttl) is the only way to move forward.
+    // Default no-update policy: any cached version wins, never hit the network.
     const newest = newestCached(repoDir, repo);
     if (newest) return { tag: newest.tag, cachedBin: newest.bin };
   } else if (ttlMs > 0) {
-    // Opt-in staleness: reuse the recorded 'latest' only while fresh.
     const record = readJsonSafe(path.join(repoDir, "latest.json"));
     if (record && record.tag && Date.now() - (record.ts || 0) < ttlMs) {
       const cachedBin = binPathForTag(repoDir, record.tag, repo);
@@ -286,14 +420,30 @@ async function resolveRelease(owner, repo, pinnedTag, repoDir, ttlMs) {
     }
   } // ttlMs === 0 → always re-resolve via the API below
 
-  const apiUrl = pinnedTag
-    ? `https://api.github.com/repos/${owner}/${repo}/releases/tags/${encodeURIComponent(pinnedTag)}`
-    : `https://api.github.com/repos/${owner}/${repo}/releases/latest`;
-  let release;
+  let tag, assets;
   try {
-    release = await httpJson(apiUrl);
+    if (provider === "github") {
+      const apiUrl = pinnedTag
+        ? `https://api.github.com/repos/${owner}/${repo}/releases/tags/${encodeURIComponent(pinnedTag)}`
+        : `https://api.github.com/repos/${owner}/${repo}/releases/latest`;
+      const release = await httpJson(apiUrl, "api.github.com");
+      tag = release.tag_name || pinnedTag;
+      assets = release.assets;
+    } else {
+      const encodedProject = encodeURIComponent(`${owner}/${repo}`);
+      const apiUrl = pinnedTag
+        ? `https://${host}/api/v4/projects/${encodedProject}/releases/${encodeURIComponent(pinnedTag)}`
+        : `https://${host}/api/v4/projects/${encodedProject}/releases?per_page=1`;
+      const raw = await httpJson(apiUrl, host);
+      const release = Array.isArray(raw) ? raw[0] : raw;
+      tag = release?.tag_name || pinnedTag;
+      // Normalize GitLab links to the same shape GitHub assets use.
+      assets = (release?.assets?.links || []).map((link) => ({
+        name: link.name,
+        browser_download_url: link.url,
+      }));
+    }
   } catch (err) {
-    // Network/rate-limit: fall back to newest already-cached version.
     const newest = newestCached(repoDir, repo);
     if (newest) {
       process.stderr.write(`mcp-bin: ${err.message}; using cached ${newest.tag}\n`);
@@ -302,8 +452,7 @@ async function resolveRelease(owner, repo, pinnedTag, repoDir, ttlMs) {
     throw err;
   }
 
-  const tag = release.tag_name || pinnedTag;
-  if (!tag || !Array.isArray(release.assets)) die("release has no tag/assets", 1);
+  if (!tag || !Array.isArray(assets)) die("release has no tag/assets", 1);
   if (!pinnedTag) {
     fs.mkdirSync(repoDir, { recursive: true });
     fs.writeFileSync(
@@ -311,11 +460,7 @@ async function resolveRelease(owner, repo, pinnedTag, repoDir, ttlMs) {
       JSON.stringify({ tag, ts: Date.now() })
     );
   }
-  return {
-    tag,
-    assets: release.assets,
-    cachedBin: binPathForTag(repoDir, tag, repo),
-  };
+  return { tag, assets, cachedBin: binPathForTag(repoDir, tag, repo) };
 }
 
 function expire(owner, repo, repoDir, removeAllVersions) {
@@ -344,11 +489,11 @@ function expire(owner, repo, repoDir, removeAllVersions) {
   );
 }
 
-async function download(asset, tagDir, repo) {
+async function download(asset, tagDir, repo, host = "github.com", checksum = null) {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mcp-bin-"));
   try {
     const archivePath = path.join(tmpDir, asset.name);
-    const response = await httpGet(asset.browser_download_url, {});
+    const response = await httpGet(asset.browser_download_url, authHeader(host));
     await new Promise((done, fail) => {
       const writeStream = fs.createWriteStream(archivePath);
       response.pipe(writeStream);
@@ -356,6 +501,33 @@ async function download(asset, tagDir, repo) {
       writeStream.on("error", fail);
       response.on("error", fail);
     });
+
+    if (checksum) {
+      const sumResponse = await httpGet(
+        checksum.asset.browser_download_url,
+        authHeader(host)
+      );
+      const sumChunks = [];
+      for await (const chunk of sumResponse) sumChunks.push(chunk);
+      const want = parseDigest(
+        Buffer.concat(sumChunks).toString("utf8"),
+        asset.name
+      );
+      if (!want) {
+        die(`checksum file ${checksum.asset.name} has no digest for ${asset.name}`, 1);
+      }
+      const got = crypto
+        .createHash(checksum.algo)
+        .update(fs.readFileSync(archivePath))
+        .digest("hex");
+      if (got.toLowerCase() !== want) {
+        die(
+          `${checksum.algo} mismatch for ${asset.name}\n` +
+            `  expected ${want}\n  got      ${got}`,
+          1
+        );
+      }
+    }
 
     const extractDir = path.join(tmpDir, "x");
     fs.mkdirSync(extractDir);
@@ -406,7 +578,6 @@ function parseArgs(argv) {
     } else if (arg.startsWith("--ttl=")) {
       ttlRaw = arg.slice("--ttl=".length);
     } else {
-      // First non-option token: source, then everything else is passthrough.
       const rest = argv.slice(i);
       const source = rest[0];
       if (!source) die("missing <source> (github url or owner/repo)", 2);
@@ -429,21 +600,36 @@ async function main() {
     const rest = argv.slice(1);
     const source = rest.find((arg) => !arg.startsWith("-"));
     if (!source) die("expire requires a url or owner/repo", 2);
-    const { owner, repo } = parseSource(source);
-    expire(owner, repo, cacheRootFor(owner, repo), rest.includes("--all"));
+    const { owner, repo, host } = parseSource(source);
+    expire(owner, repo, cacheRootFor(owner, repo, host), rest.includes("--all"));
     process.exit(0);
   }
 
   const { ttlMs, source, forward } = parseArgs(argv);
-  const { owner, repo, tag } = parseSource(source);
-  const repoDir = cacheRootFor(owner, repo);
+  const { owner, repo, tag, host, provider } = parseSource(source);
+  const repoDir = cacheRootFor(owner, repo, host);
 
-  const resolved = await resolveRelease(owner, repo, tag, repoDir, ttlMs);
+  const resolved = await resolveRelease(
+    owner,
+    repo,
+    tag,
+    repoDir,
+    ttlMs,
+    provider,
+    host
+  );
   let binPath = resolved.cachedBin;
   if (!binPath) {
     if (!resolved.assets) die("no assets to download for resolved release", 1);
     const asset = pickAsset(resolved.assets);
-    binPath = await download(asset, path.join(repoDir, sanitize(resolved.tag)), repo);
+    const checksum = pickChecksum(resolved.assets, asset.name);
+    binPath = await download(
+      asset,
+      path.join(repoDir, sanitize(resolved.tag)),
+      repo,
+      host,
+      checksum
+    );
   }
   execServer(binPath, forward);
 }
@@ -454,10 +640,14 @@ if (require.main === module) {
 
 module.exports = {
   parseDuration,
+  detectProvider,
   parseSource,
+  gitCredential,
   sanitize,
   platformTokens,
   pickAsset,
+  pickChecksum,
+  parseDigest,
   parseArgs,
   cacheRootFor,
 };
