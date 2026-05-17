@@ -19,6 +19,34 @@ function runCli(args, opts = {}) {
   });
 }
 
+// Cross-platform fake server binary in `tagDir`, plus the .bin.json that
+// binPathForTag reads. POSIX: a chmod+x /bin/sh script; Windows: a .cmd shim.
+// opts.line → echo a static line to stderr; opts.saw → echo "SAW=<$envVar>".
+function writeFakeBin(tagDir, baseName, opts) {
+  fs.mkdirSync(tagDir, { recursive: true });
+  const isWin = process.platform === "win32";
+  const binName = isWin ? `${baseName}.cmd` : baseName;
+  let body;
+  if (isWin) {
+    const stmt = opts.saw
+      ? `>&2 echo SAW=%${opts.saw}%`
+      : `>&2 echo ${opts.line}`;
+    body = `@echo off\r\n${stmt}\r\n`;
+  } else {
+    const stmt = opts.saw
+      ? `printf 'SAW=%s\\n' "$${opts.saw}" >&2`
+      : `echo "${opts.line}" >&2`;
+    body = `#!/bin/sh\n${stmt}\n`;
+  }
+  const binFile = path.join(tagDir, binName);
+  fs.writeFileSync(binFile, body);
+  if (!isWin) fs.chmodSync(binFile, 0o755);
+  fs.writeFileSync(
+    path.join(tagDir, ".bin.json"),
+    JSON.stringify({ bin: binName, asset: binName })
+  );
+}
+
 // ---------- unit: parseDuration ----------
 
 test("parseDuration: empty/never → null (no-update)", () => {
@@ -408,18 +436,12 @@ test("cli: expire gitlab url uses host-prefixed cache dir", () => {
 
 // Regression: env from the MCP config must reach the launched server.
 // A pinned, pre-seeded fake "binary" avoids any network.
-test("cli: config env is passed through to the launched binary", { skip: process.platform === "win32" }, () => {
+test("cli: config env is passed through to the launched binary", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mb-test-"));
   try {
-    const tagDir = path.join(dir, "o-r", "faketag");
-    fs.mkdirSync(tagDir, { recursive: true });
-    const fake = path.join(tagDir, "server");
-    fs.writeFileSync(fake, '#!/bin/sh\necho "SAW=$MB_PASSED" >&2\n');
-    fs.chmodSync(fake, 0o755);
-    fs.writeFileSync(
-      path.join(tagDir, ".bin.json"),
-      JSON.stringify({ bin: "server", asset: "server" })
-    );
+    writeFakeBin(path.join(dir, "o-r", "faketag"), "server", {
+      saw: "MB_PASSED",
+    });
     const r = runCli(["o/r@faketag"], {
       env: { MCP_BIN_DIR: dir, MB_PASSED: "hello-from-config" },
     });
@@ -431,19 +453,11 @@ test("cli: config env is passed through to the launched binary", { skip: process
 });
 
 // GitLab: cached binary served from host-prefixed dir.
-test("cli: gitlab cached binary is found and exec'd", { skip: process.platform === "win32" }, () => {
+test("cli: gitlab cached binary is found and exec'd", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mb-test-"));
   try {
     const repoDir = path.join(dir, "gitlab.example.com--org-tool");
-    const tagDir = path.join(repoDir, "v1.0.0");
-    fs.mkdirSync(tagDir, { recursive: true });
-    const fake = path.join(tagDir, "tool");
-    fs.writeFileSync(fake, '#!/bin/sh\necho "GITLAB_OK" >&2\n');
-    fs.chmodSync(fake, 0o755);
-    fs.writeFileSync(
-      path.join(tagDir, ".bin.json"),
-      JSON.stringify({ bin: "tool", asset: "tool.tar.gz" })
-    );
+    writeFakeBin(path.join(repoDir, "v1.0.0"), "tool", { line: "GITLAB_OK" });
     const r = runCli(
       ["https://gitlab.example.com/org/tool/-/releases/v1.0.0"],
       { env: { MCP_BIN_DIR: dir } }
@@ -456,19 +470,11 @@ test("cli: gitlab cached binary is found and exec'd", { skip: process.platform =
 });
 
 // SSH URL: cached binary resolved the same as HTTPS for the same provider/host.
-test("cli: ssh git@ url resolves cache same as https for gitlab", { skip: process.platform === "win32" }, () => {
+test("cli: ssh git@ url resolves cache same as https for gitlab", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mb-test-"));
   try {
     const repoDir = path.join(dir, "gitlab.example.com--org-tool");
-    const tagDir = path.join(repoDir, "v2.0.0");
-    fs.mkdirSync(tagDir, { recursive: true });
-    const fake = path.join(tagDir, "tool");
-    fs.writeFileSync(fake, '#!/bin/sh\necho "SSH_OK" >&2\n');
-    fs.chmodSync(fake, 0o755);
-    fs.writeFileSync(
-      path.join(tagDir, ".bin.json"),
-      JSON.stringify({ bin: "tool", asset: "tool.tar.gz" })
-    );
+    writeFakeBin(path.join(repoDir, "v2.0.0"), "tool", { line: "SSH_OK" });
     const r = runCli(
       ["git@gitlab.example.com:org/tool@v2.0.0"],
       { env: { MCP_BIN_DIR: dir } }

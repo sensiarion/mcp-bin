@@ -553,14 +553,28 @@ async function download(asset, tagDir, repo, host = "github.com", checksum = nul
 }
 
 function execServer(binPath, args) {
-  // Replace this Node process with the binary: exactly ONE process for the
-  // whole MCP session, no idle Node parent. process.execve is POSIX-only and
-  // Node >= 22 (a hard requirement — there is intentionally no spawn
-  // fallback, so the single-process guarantee always holds).
+  if (process.platform === "win32") {
+    // Windows has no execve equivalent: stay resident as a thin supervisor —
+    // one extra Node process for the session, stdio passed straight through
+    // so the client still speaks MCP to the binary. A real server asset is an
+    // .exe (spawned directly, so its args can't be reinterpreted by a shell);
+    // .cmd/.bat are only test shims and need the shell to run.
+    const ext = path.extname(binPath).toLowerCase();
+    const result = spawnSync(binPath, args, {
+      stdio: "inherit",
+      windowsHide: true,
+      shell: ext === ".cmd" || ext === ".bat",
+    });
+    if (result.error) {
+      die(`failed to launch ${binPath}: ${result.error.message}`, 1);
+    }
+    process.exit(result.status ?? (result.signal ? 1 : 0));
+  }
+  // POSIX: replace this process image with the binary — exactly ONE process
+  // for the whole MCP session, no idle Node parent. Needs Node >= 22.
   if (typeof process.execve !== "function") {
     die(
-      "process.execve unavailable — mcp-bin requires Node >= 22 on a " +
-        "POSIX OS (macOS/Linux); Windows is not supported",
+      "process.execve unavailable — on macOS/Linux mcp-bin requires Node >= 22",
       1
     );
   }

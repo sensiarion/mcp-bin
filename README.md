@@ -12,7 +12,7 @@ npx mcp-bin <release url | owner/repo[@tag]>
 
 ### Single process
 
-The launcher does **not** stay resident wrapping the server. It uses `process.execve` (Node ≥ 22, POSIX) to **replace its own image** with the server binary — same PID, no idle Node parent. There is **no spawn fallback**: the single-process guarantee always holds, or the launcher exits with a clear error (Node < 22 / Windows are unsupported). With `npx` the only extra process is npm's own `npx` supervisor; to drop that too, install the launcher (`npm i -g mcp-bin`) and use `"command": "mcp-bin"` instead of `npx`.
+On **macOS/Linux** the launcher does **not** stay resident: it uses `process.execve` (Node ≥ 22) to **replace its own image** with the server binary — same PID, no idle Node parent. **Windows** has no `execve` equivalent, so there the launcher stays as a thin supervisor — one extra Node process that just passes stdio straight through (unavoidable on Windows). With `npx` there is also npm's own `npx` supervisor; to drop that, install the launcher (`npm i -g mcp-bin`) and use `"command": "mcp-bin"` instead of `npx`.
 
 ## Use in an MCP client
 
@@ -146,7 +146,7 @@ All other env vars are passed through to the launched binary untouched.
 
 ## Requirements
 
-- **Node.js ≥ 22 on a POSIX OS (macOS/Linux)** — hard requirement. The single-process design relies on `process.execve`; there is no fallback, so Node < 22 or Windows exits with a clear error instead of silently degrading. Only Node built-ins are used; zero dependencies.
+- **Node.js ≥ 22** — hard requirement. macOS/Linux run as a single process via `process.execve`; Windows (no `execve`) keeps one thin Node supervisor that passes stdio through. Only Node built-ins are used; zero dependencies.
 - `git` on `PATH` (used to reuse your saved credentials for private repos)
 - `tar` (and/or `unzip`) on `PATH` for archive assets
 
@@ -175,7 +175,7 @@ node --test                     # test suite (Node built-in runner, no deps)
 MCP_BIN_DIR=$(mktemp -d) node bin/mcp-bin.js OWNER/REPO   # isolated cache for testing
 ```
 
-Tests (`test/*.test.js`) are unit (pure helpers) + offline CLI integration — no network. CI (`.github/workflows/ci.yml`) runs them on Node 18/20/22 × Linux/macOS for every push & PR; the publish workflow re-runs them before `npm publish`.
+Tests (`test/*.test.js`) are unit (pure helpers) + offline CLI integration — no network. CI (`.github/workflows/ci.yml`) runs them on Node 22/24 × Linux/macOS/Windows for every push & PR; the publish workflow re-runs them before `npm publish`.
 
 ### Release (publish to npm)
 
