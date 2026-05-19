@@ -485,3 +485,70 @@ test("cli: ssh git@ url resolves cache same as https for gitlab", () => {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// ---------- ~/.mcp-bin/bin latest-symlink feature ----------
+
+test("linkLatestBin: exposes the newest cached version under <root>/bin", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mb-test-"));
+  const prev = process.env.MCP_BIN_DIR;
+  process.env.MCP_BIN_DIR = dir;
+  try {
+    const repoDir = path.join(dir, "owner-tool");
+    writeFakeBin(path.join(repoDir, "v0.1.0"), "tool", { line: "OLD" });
+    writeFakeBin(path.join(repoDir, "v0.2.0"), "tool", { line: "NEW" });
+
+    mb.linkLatestBin(repoDir, "tool", null);
+
+    const isWin = process.platform === "win32";
+    const linked = path.join(dir, "bin", isWin ? "tool.cmd" : "tool");
+    assert.ok(fs.existsSync(linked), "bin/<name> should exist");
+    // Resolves to the v0.2.0 copy, never v0.1.0.
+    const real = fs.realpathSync(linked);
+    assert.match(real.replace(/\\/g, "/"), /v0\.2\.0/);
+    assert.doesNotMatch(real.replace(/\\/g, "/"), /v0\.1\.0/);
+  } finally {
+    if (prev === undefined) delete process.env.MCP_BIN_DIR;
+    else process.env.MCP_BIN_DIR = prev;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("linkLatestBin: re-link replaces an older entry (only latest kept)", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mb-test-"));
+  const prev = process.env.MCP_BIN_DIR;
+  process.env.MCP_BIN_DIR = dir;
+  try {
+    const repoDir = path.join(dir, "owner-tool");
+    writeFakeBin(path.join(repoDir, "v0.1.0"), "tool", { line: "OLD" });
+    mb.linkLatestBin(repoDir, "tool", null);
+    writeFakeBin(path.join(repoDir, "v0.2.0"), "tool", { line: "NEW" });
+    mb.linkLatestBin(repoDir, "tool", null);
+
+    const isWin = process.platform === "win32";
+    const linked = path.join(dir, "bin", isWin ? "tool.cmd" : "tool");
+    assert.match(
+      fs.realpathSync(linked).replace(/\\/g, "/"),
+      /v0\.2\.0/,
+      "stale v0.1.0 link must be replaced by v0.2.0"
+    );
+  } finally {
+    if (prev === undefined) delete process.env.MCP_BIN_DIR;
+    else process.env.MCP_BIN_DIR = prev;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("cli: launching a cached server also drops it in <root>/bin", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mb-test-"));
+  try {
+    const repoDir = path.join(dir, "owner-tool");
+    writeFakeBin(path.join(repoDir, "v1.0.0"), "tool", { line: "RAN" });
+    const r = runCli(["owner/tool@v1.0.0"], { env: { MCP_BIN_DIR: dir } });
+    assert.equal(r.status, 0);
+    const isWin = process.platform === "win32";
+    const linked = path.join(dir, "bin", isWin ? "tool.cmd" : "tool");
+    assert.ok(fs.existsSync(linked), "bin/<name> created on launch");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

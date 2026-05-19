@@ -552,6 +552,42 @@ async function download(asset, tagDir, repo, host = "github.com", checksum = nul
   }
 }
 
+// Root of the cache (parent of every per-repo dir). Mirrors cacheRootFor.
+function mcpBinRoot() {
+  return process.env.MCP_BIN_DIR || path.join(os.homedir(), ".mcp-bin");
+}
+
+// Keep ~/.mcp-bin/bin/<name> pointing at the NEWEST cached version of this
+// repo's binary, so cached MCP servers double as CLIs on PATH (one stable
+// name per binary; newest wins). Best-effort: never breaks a launch.
+function linkLatestBin(repoDir, repo, fallbackBin) {
+  try {
+    const newest = newestCached(repoDir, repo);
+    const target = (newest && newest.bin) || fallbackBin;
+    if (!target || !fs.existsSync(target)) return;
+
+    const binDir = path.join(mcpBinRoot(), "bin");
+    fs.mkdirSync(binDir, { recursive: true });
+    const link = path.join(binDir, path.basename(target));
+
+    // Replace any existing entry so only the latest version is exposed.
+    try {
+      fs.rmSync(link, { force: true });
+    } catch {}
+
+    try {
+      // Windows file symlinks need privilege/Dev Mode; 'junction' is
+      // dir-only, so fall back to a hard copy there.
+      fs.symlinkSync(target, link, "file");
+    } catch {
+      fs.copyFileSync(target, link);
+      if (process.platform !== "win32") fs.chmodSync(link, 0o755);
+    }
+  } catch {
+    // symlink/copy is a convenience; a failure must not abort the server.
+  }
+}
+
 function execServer(binPath, args) {
   if (process.platform === "win32") {
     // Windows has no execve equivalent: stay resident as a thin supervisor —
@@ -645,6 +681,7 @@ async function main() {
       checksum
     );
   }
+  linkLatestBin(repoDir, repo, binPath);
   execServer(binPath, forward);
 }
 
@@ -664,4 +701,6 @@ module.exports = {
   parseDigest,
   parseArgs,
   cacheRootFor,
+  mcpBinRoot,
+  linkLatestBin,
 };

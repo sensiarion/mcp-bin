@@ -126,6 +126,32 @@ The default is a **no-update policy**: a cached server is reused forever. Move f
 
 Override the cache root with `MCP_BIN_DIR`.
 
+## CLI shims — `~/.mcp-bin/bin`
+
+Every launch also links the resolved binary into a flat **`~/.mcp-bin/bin/`**
+directory under the name the asset ships (e.g. `thin-worktree`,
+`thin-worktree.exe`). Only the **newest cached version** of each binary is
+exposed — re-launching a newer release replaces the entry, so the name always
+points at the latest. It is a symlink where the OS allows one, otherwise a
+copy (Windows without Developer Mode).
+
+This lets a cached MCP server double as a normal CLI — useful for plugin
+hooks and scripts that must invoke the tool directly, not over MCP. **Add the
+directory to your `PATH`** (the binary appears there after the server has been
+launched at least once):
+
+```sh
+# bash/zsh — ~/.zshrc or ~/.bashrc
+export PATH="$HOME/.mcp-bin/bin:$PATH"
+```
+```powershell
+# Windows PowerShell profile ($PROFILE)
+$env:Path = "$HOME\.mcp-bin\bin;$env:Path"
+```
+
+Honors `MCP_BIN_DIR` (the shim dir is `$MCP_BIN_DIR/bin`). Linking is
+best-effort: a failure never aborts the server launch.
+
 ## Integrity
 
 If the release publishes a checksum for the asset, the download is verified before it is cached or run. A mismatch aborts the launch — nothing is cached. Supported, in priority order:
