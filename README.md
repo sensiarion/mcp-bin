@@ -75,9 +75,14 @@ mcp-bin [--ttl <dur>] <source> [-- server-args...]
 mcp-bin expire <source> [--all]
 ```
 
-## Private repositories
+## Public releases only
 
-Private GitHub and GitLab repos (including self-hosted GitLab) work automatically **if `git clone` of that repo works on your machine** — the launcher reuses git's own saved credentials (the same credential helper / keychain / `~/.netrc` git already uses). There is nothing extra to set up and no token to put in your config. If you can clone it, mcp-bin can fetch its releases.
+mcp-bin fetches releases anonymously — **public repos only**. Earlier
+versions tried to reuse `git credential fill` for private repos, but the
+GitHub/GitLab Releases API needs a PAT/OAuth scope (not basic auth), so it
+never actually authenticated; it only managed to surface password prompts
+for users with saved git credentials. Removed in v0.3.0. For private tools
+use `cargo install` / `npm i -g <pkg>` directly.
 
 ## Updating
 
@@ -173,7 +178,6 @@ All other env vars are passed through to the launched binary untouched.
 ## Requirements
 
 - **Node.js ≥ 22** — hard requirement. macOS/Linux run as a single process via `process.execve`; Windows (no `execve`) keeps one thin Node supervisor that passes stdio through. Only Node built-ins are used; zero dependencies.
-- `git` on `PATH` (used to reuse your saved credentials for private repos)
 - `tar` (and/or `unzip`) on `PATH` for archive assets
 
 ## For server authors

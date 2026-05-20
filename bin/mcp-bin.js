@@ -10,9 +10,11 @@
  * ~/.mcp-bin (override: MCP_BIN_DIR), and execs it with stdio inherited so it
  * speaks MCP directly to the client. No global install, no config.
  *
- * Private GitHub/GitLab (incl. self-hosted) work with no extra setup: the
- * launcher reuses git's saved credentials, so if `git clone` works, so does
- * this. SSH git@host:owner/repo URLs are accepted as input.
+ * Public releases only. Private GitHub/GitLab repos are NOT supported: a
+ * tokenless `git credential fill` reuse can't authenticate the releases API
+ * anyway (which needs a PAT/OAuth scope, not basic auth), so trying it just
+ * prompted users for passwords that wouldn't have worked. Use a public
+ * release, or `cargo install` / `npm i -g` the tool directly.
  */
 
 const fs = require("fs");
@@ -41,8 +43,8 @@ function usage() {
     "Usage:\n" +
       "  mcp-bin [--ttl <dur>] <release url | owner/repo[@tag]> [-- args...]\n" +
       "  mcp-bin expire <url | owner/repo> [--all]\n" +
-      "\nGitHub and GitLab, public or private (incl. self-hosted). Private repos\n" +
-      "need no setup: if `git clone` works for the repo, so does mcp-bin.\n" +
+      "\nPublic GitHub and GitLab releases (incl. self-hosted GitLab). Private\n" +
+      "repos are not supported — use `cargo install` / `npm i -g` for those.\n" +
       "\nDefault: once a release is cached it is reused forever (no update\n" +
       "check, no network). Pass --ttl to re-check 'latest' after a duration,\n" +
       "or run `mcp-bin expire` to force the next launch to re-resolve.\n" +
@@ -130,22 +132,24 @@ function parseSource(source) {
   };
 }
 
-function httpGet(url, headers, redirectsLeft = MAX_REDIRECTS) {
+function httpGet(url, redirectsLeft = MAX_REDIRECTS) {
   return new Promise((resolve, reject) => {
     const request = https.get(
       url,
-      { headers: { "User-Agent": "mcp-bin", Accept: "*/*", ...headers } },
+      { headers: { "User-Agent": "mcp-bin", Accept: "*/*" } },
       (response) => {
         const status = response.statusCode || 0;
         if (status >= 300 && status < 400 && response.headers.location) {
           response.resume();
           if (redirectsLeft <= 0) return reject(new Error("too many redirects"));
           const nextUrl = new URL(response.headers.location, url).toString();
-          return resolve(httpGet(nextUrl, headers, redirectsLeft - 1));
+          return resolve(httpGet(nextUrl, redirectsLeft - 1));
         }
         if (status !== 200) {
           response.resume();
-          return reject(new Error(`HTTP ${status} for ${url}`));
+          const err = new Error(`HTTP ${status} for ${url}`);
+          err.status = status;
+          return reject(err);
         }
         resolve(response);
       }
@@ -157,43 +161,8 @@ function httpGet(url, headers, redirectsLeft = MAX_REDIRECTS) {
   });
 }
 
-// git's own saved credential for a host (so private repos need no extra setup).
-// Short timeout so a misconfigured helper can't block the launch. Memoized:
-// one launch hits the API then the asset download for the same host.
-const credentialCache = new Map();
-function gitCredential(host) {
-  if (credentialCache.has(host)) return credentialCache.get(host);
-  const result = spawnSync("git", ["credential", "fill"], {
-    input: `protocol=https\nhost=${host}\n\n`,
-    encoding: "utf8",
-    stdio: ["pipe", "pipe", "ignore"],
-    timeout: 2000,
-  });
-  let cred = null;
-  if (!result.error && result.status === 0 && result.stdout) {
-    const map = {};
-    for (const line of result.stdout.split("\n")) {
-      const eq = line.indexOf("=");
-      if (eq > 0) map[line.slice(0, eq)] = line.slice(eq + 1).trim();
-    }
-    if (map.username && map.password) {
-      cred = { username: map.username, password: map.password };
-    }
-  }
-  credentialCache.set(host, cred);
-  return cred;
-}
-
-function authHeader(host) {
-  const cred = gitCredential(host);
-  if (!cred) return {};
-  const encoded = Buffer.from(`${cred.username}:${cred.password}`).toString("base64");
-  return { Authorization: `Basic ${encoded}` };
-}
-
-async function httpJson(url, host) {
-  const headers = { Accept: "application/json", ...authHeader(host) };
-  const response = await httpGet(url, headers);
+async function httpJson(url) {
+  const response = await httpGet(url);
   const chunks = [];
   for await (const chunk of response) chunks.push(chunk);
   return JSON.parse(Buffer.concat(chunks).toString("utf8"));
@@ -334,7 +303,7 @@ function findBinary(rootDir, repo) {
   }
 
   const metadataExt = /\.(sha256|sha512|sig|asc|txt|md|json|pem)$/i;
-  const docFile = /(^|\/)(license|readme|changelog)/i;
+  const docFile = /(^|[/\\])(license|readme|changelog)/i;
   const candidates = files.filter(
     (f) => !metadataExt.test(f) && !docFile.test(f)
   );
@@ -366,7 +335,7 @@ function cacheRootFor(owner, repo, host = "github.com") {
 }
 
 // Cached binary path for a specific tag, or null if not present.
-function binPathForTag(repoDir, tag, repo) {
+function binPathForTag(repoDir, tag) {
   const tagDir = path.join(repoDir, sanitize(tag));
   const meta = readJsonSafe(path.join(tagDir, ".bin.json"));
   if (meta && meta.bin) {
@@ -377,7 +346,7 @@ function binPathForTag(repoDir, tag, repo) {
 }
 
 // Highest cached tag (lexicographic) that still has a usable binary.
-function newestCached(repoDir, repo) {
+function newestCached(repoDir) {
   let tagDirs;
   try {
     tagDirs = fs
@@ -389,7 +358,7 @@ function newestCached(repoDir, repo) {
   }
   tagDirs.sort().reverse();
   for (const tag of tagDirs) {
-    const bin = binPathForTag(repoDir, tag, repo);
+    const bin = binPathForTag(repoDir, tag);
     if (bin) return { tag, bin };
   }
   return null;
@@ -406,16 +375,16 @@ async function resolveRelease(
 ) {
   if (pinnedTag) {
     // A pinned tag is immutable: a cached copy is always authoritative.
-    const cachedBin = binPathForTag(repoDir, pinnedTag, repo);
+    const cachedBin = binPathForTag(repoDir, pinnedTag);
     if (cachedBin) return { tag: pinnedTag, cachedBin };
   } else if (ttlMs == null) {
     // Default no-update policy: any cached version wins, never hit the network.
-    const newest = newestCached(repoDir, repo);
+    const newest = newestCached(repoDir);
     if (newest) return { tag: newest.tag, cachedBin: newest.bin };
   } else if (ttlMs > 0) {
     const record = readJsonSafe(path.join(repoDir, "latest.json"));
     if (record && record.tag && Date.now() - (record.ts || 0) < ttlMs) {
-      const cachedBin = binPathForTag(repoDir, record.tag, repo);
+      const cachedBin = binPathForTag(repoDir, record.tag);
       if (cachedBin) return { tag: record.tag, cachedBin };
     }
   } // ttlMs === 0 → always re-resolve via the API below
@@ -426,7 +395,7 @@ async function resolveRelease(
       const apiUrl = pinnedTag
         ? `https://api.github.com/repos/${owner}/${repo}/releases/tags/${encodeURIComponent(pinnedTag)}`
         : `https://api.github.com/repos/${owner}/${repo}/releases/latest`;
-      const release = await httpJson(apiUrl, "api.github.com");
+      const release = await httpJson(apiUrl);
       tag = release.tag_name || pinnedTag;
       assets = release.assets;
     } else {
@@ -434,7 +403,7 @@ async function resolveRelease(
       const apiUrl = pinnedTag
         ? `https://${host}/api/v4/projects/${encodedProject}/releases/${encodeURIComponent(pinnedTag)}`
         : `https://${host}/api/v4/projects/${encodedProject}/releases?per_page=1`;
-      const raw = await httpJson(apiUrl, host);
+      const raw = await httpJson(apiUrl);
       const release = Array.isArray(raw) ? raw[0] : raw;
       tag = release?.tag_name || pinnedTag;
       // Normalize GitLab links to the same shape GitHub assets use.
@@ -444,7 +413,17 @@ async function resolveRelease(
       }));
     }
   } catch (err) {
-    const newest = newestCached(repoDir, repo);
+    // 404 == release missing; an explicit ask wasn't found, so don't silently
+    // serve a different cached version — say so plainly and exit.
+    if (err.status === 404) {
+      const ref = pinnedTag ? `@${pinnedTag}` : " (latest release)";
+      die(
+        `release not found: ${owner}/${repo}${ref} on ${host}.\n` +
+          `verify the repo exists and is public, and that it has a release published.`,
+        1
+      );
+    }
+    const newest = newestCached(repoDir);
     if (newest) {
       process.stderr.write(`mcp-bin: ${err.message}; using cached ${newest.tag}\n`);
       return { tag: newest.tag, cachedBin: newest.bin };
@@ -460,7 +439,7 @@ async function resolveRelease(
       JSON.stringify({ tag, ts: Date.now() })
     );
   }
-  return { tag, assets, cachedBin: binPathForTag(repoDir, tag, repo) };
+  return { tag, assets, cachedBin: binPathForTag(repoDir, tag) };
 }
 
 function expire(owner, repo, repoDir, removeAllVersions) {
@@ -489,11 +468,11 @@ function expire(owner, repo, repoDir, removeAllVersions) {
   );
 }
 
-async function download(asset, tagDir, repo, host = "github.com", checksum = null) {
+async function download(asset, tagDir, repo, checksum = null) {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mcp-bin-"));
   try {
     const archivePath = path.join(tmpDir, asset.name);
-    const response = await httpGet(asset.browser_download_url, authHeader(host));
+    const response = await httpGet(asset.browser_download_url);
     await new Promise((done, fail) => {
       const writeStream = fs.createWriteStream(archivePath);
       response.pipe(writeStream);
@@ -503,10 +482,7 @@ async function download(asset, tagDir, repo, host = "github.com", checksum = nul
     });
 
     if (checksum) {
-      const sumResponse = await httpGet(
-        checksum.asset.browser_download_url,
-        authHeader(host)
-      );
+      const sumResponse = await httpGet(checksum.asset.browser_download_url);
       const sumChunks = [];
       for await (const chunk of sumResponse) sumChunks.push(chunk);
       const want = parseDigest(
@@ -560,9 +536,9 @@ function mcpBinRoot() {
 // Keep ~/.mcp-bin/bin/<name> pointing at the NEWEST cached version of this
 // repo's binary, so cached MCP servers double as CLIs on PATH (one stable
 // name per binary; newest wins). Best-effort: never breaks a launch.
-function linkLatestBin(repoDir, repo, fallbackBin) {
+function linkLatestBin(repoDir, fallbackBin) {
   try {
-    const newest = newestCached(repoDir, repo);
+    const newest = newestCached(repoDir);
     const target = (newest && newest.bin) || fallbackBin;
     if (!target || !fs.existsSync(target)) return;
 
@@ -677,11 +653,10 @@ async function main() {
       asset,
       path.join(repoDir, sanitize(resolved.tag)),
       repo,
-      host,
       checksum
     );
   }
-  linkLatestBin(repoDir, repo, binPath);
+  linkLatestBin(repoDir, binPath);
   execServer(binPath, forward);
 }
 
@@ -693,7 +668,6 @@ module.exports = {
   parseDuration,
   detectProvider,
   parseSource,
-  gitCredential,
   sanitize,
   platformTokens,
   pickAsset,

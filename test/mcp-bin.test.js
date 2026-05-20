@@ -162,26 +162,6 @@ test("parseSource: SSH git@ urls", () => {
   });
 });
 
-// ---------- unit: gitCredential ----------
-
-test("gitCredential: returns null for unknown host (no credentials stored)", () => {
-  // A random UUID hostname will never have credentials in any git store.
-  const result = mb.gitCredential("no-such-host-7f3a9.invalid");
-  assert.equal(result, null);
-});
-
-test("gitCredential: returns { username, password } shape or null", () => {
-  // We can't guarantee credentials exist in CI, but the return type must be
-  // either null or an object with string username and password fields.
-  const result = mb.gitCredential("github.com");
-  if (result !== null) {
-    assert.equal(typeof result.username, "string");
-    assert.equal(typeof result.password, "string");
-    assert.ok(result.username.length > 0);
-    assert.ok(result.password.length > 0);
-  }
-});
-
 // ---------- unit: sanitize ----------
 
 test("sanitize: keeps safe chars, replaces the rest", () => {
@@ -497,7 +477,7 @@ test("linkLatestBin: exposes the newest cached version under <root>/bin", () => 
     writeFakeBin(path.join(repoDir, "v0.1.0"), "tool", { line: "OLD" });
     writeFakeBin(path.join(repoDir, "v0.2.0"), "tool", { line: "NEW" });
 
-    mb.linkLatestBin(repoDir, "tool", null);
+    mb.linkLatestBin(repoDir, null);
 
     const isWin = process.platform === "win32";
     const linked = path.join(dir, "bin", isWin ? "tool.cmd" : "tool");
@@ -520,9 +500,9 @@ test("linkLatestBin: re-link replaces an older entry (only latest kept)", () => 
   try {
     const repoDir = path.join(dir, "owner-tool");
     writeFakeBin(path.join(repoDir, "v0.1.0"), "tool", { line: "OLD" });
-    mb.linkLatestBin(repoDir, "tool", null);
+    mb.linkLatestBin(repoDir, null);
     writeFakeBin(path.join(repoDir, "v0.2.0"), "tool", { line: "NEW" });
-    mb.linkLatestBin(repoDir, "tool", null);
+    mb.linkLatestBin(repoDir, null);
 
     const isWin = process.platform === "win32";
     const linked = path.join(dir, "bin", isWin ? "tool.cmd" : "tool");
