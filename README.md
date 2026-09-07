@@ -190,6 +190,10 @@ mcp-bin imposes no special packaging — it just needs release assets whose **na
 | Linux | `x86_64`/`amd64`, `aarch64`/`arm64` | `unknown-linux`, `linux` |
 | Windows | `x86_64`/`amd64`, `aarch64` | `pc-windows`, `windows`, `win` |
 
+The OS token must begin a dash/underscore-delimited segment of the name — `tool-win-x64.zip`
+counts, the `win` buried in `darwin` does not. Arch tokens match anywhere, so fused names like
+`tool-linux64` still work.
+
 Archives (`.tar.xz`, `.tar.gz`, `.tgz`, `.tar.bz2`, `.zip`) and raw binaries are supported. Signatures, installers and `source.*` are ignored as binary candidates; a `.sha256`/`.sha512` (or `SHA256SUMS`) asset is **not** ignored — it is used to verify the download (see [Integrity](#integrity)). Extraction uses the system `tar` (bsdtar on macOS/Windows reads `.zip` and `.tar.*`; GNU tar reads `.tar.*`), falling back to `unzip` for `.zip`.
 
 **Easiest path: [cargo-dist](https://opensource.axo.dev/cargo-dist/).** Its default asset naming is exactly this layout *and* it publishes per-asset `.sha256` files, so a cargo-dist-released MCP server works with mcp-bin out of the box — arch/OS-matched and checksum-verified, no extra config on either side. Tag a release, let cargo-dist build the per-target archives, and users can `npx mcp-bin OWNER/REPO` immediately. Non-cargo-dist pipelines work too, as long as asset names include the arch/OS tokens above; ship a `.sha256` alongside each archive to get verification.

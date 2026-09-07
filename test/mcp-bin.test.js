@@ -192,6 +192,53 @@ test("pickAsset: matches host, skips checksums/installers, prefers shortest", ()
   assert.equal(picked.name, hostName);
 });
 
+// A Windows host looks for "win", and "darwin" contains it. Both names below are 34 characters,
+// so the shortest-name tie-break cannot separate them either: with the darwin build listed first,
+// a Windows user used to be handed a Mach-O binary.
+test("pickAsset: 'win' does not match a darwin asset listed ahead of the Windows one", () => {
+  const assets = [
+    { name: "vcc-mcp-x86_64-apple-darwin.tar.gz", browser_download_url: "u1" },
+    { name: "vcc-mcp-x86_64-pc-windows-msvc.zip", browser_download_url: "u2" },
+  ];
+  const picked = mb.pickAsset(assets, { platform: "win32", arch: "x64" });
+  assert.equal(picked.name, "vcc-mcp-x86_64-pc-windows-msvc.zip");
+});
+
+// The bare "win" token still has to earn its place: plenty of projects publish win-x64 names.
+test("pickAsset: bare 'win' still matches win-x64 names", () => {
+  for (const name of ["tool-win-x64.zip", "tool_win_amd64.zip", "win-x64.zip"]) {
+    const picked = mb.pickAsset([{ name, browser_download_url: "u" }], {
+      platform: "win32",
+      arch: "x64",
+    });
+    assert.equal(picked.name, name);
+  }
+});
+
+test("pickAsset: a Windows asset is not a darwin match", () => {
+  const assets = [
+    { name: "vcc-mcp-x86_64-pc-windows-msvc.zip", browser_download_url: "u1" },
+    { name: "vcc-mcp-x86_64-apple-darwin.tar.gz", browser_download_url: "u2" },
+  ];
+  const picked = mb.pickAsset(assets, { platform: "darwin", arch: "x64" });
+  assert.equal(picked.name, "vcc-mcp-x86_64-apple-darwin.tar.gz");
+});
+
+test("hasOsToken: matches at a name boundary, not inside a word", () => {
+  assert.equal(mb.hasOsToken("tool-x86_64-pc-windows-msvc.zip", "win"), true);
+  assert.equal(mb.hasOsToken("tool_win_amd64.zip", "win"), true);
+  assert.equal(mb.hasOsToken("win-x64.zip", "win"), true);
+  assert.equal(mb.hasOsToken("tool-x86_64-apple-darwin.tar.gz", "win"), false);
+  assert.equal(mb.hasOsToken("tool-darwin-arm64.tar.gz", "darwin"), true);
+  assert.equal(mb.hasOsToken("tool-notmacos.tar.gz", "macos"), false);
+});
+
+test("platformTokens: an explicit host overrides the running one", () => {
+  const t = mb.platformTokens("win32", "arm64");
+  assert.ok(t.os.includes("pc-windows"));
+  assert.ok(t.arch.includes("aarch64"));
+});
+
 // ---------- unit: pickChecksum ----------
 
 test("pickChecksum: per-asset .sha256 sidecar (cargo-dist default)", () => {

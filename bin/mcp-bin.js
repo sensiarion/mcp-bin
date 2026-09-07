@@ -168,8 +168,9 @@ async function httpJson(url) {
   return JSON.parse(Buffer.concat(chunks).toString("utf8"));
 }
 
-// Name fragments a release asset must contain to match this host.
-function platformTokens() {
+// Name fragments a release asset must contain to match a host. Defaults to the host we run on;
+// the parameters are there so the matcher can be tested against the hosts we do not.
+function platformTokens(platform = process.platform, arch = process.arch) {
   const archByNodeArch = {
     x64: ["x86_64", "amd64", "x64"],
     arm64: ["aarch64", "arm64"],
@@ -181,13 +182,27 @@ function platformTokens() {
     win32: ["pc-windows", "windows", "win32", "win"],
   };
   return {
-    arch: archByNodeArch[process.arch] || [process.arch],
-    os: osByNodePlatform[process.platform] || [process.platform],
+    arch: archByNodeArch[arch] || [arch],
+    os: osByNodePlatform[platform] || [platform],
   };
 }
 
-function pickAsset(assets) {
-  const { arch: archTokens, os: osTokens } = platformTokens();
+// An OS token has to start at a name boundary instead of matching anywhere inside a word. Every
+// naming convention writes the OS as its own dash/underscore-delimited segment, and without the
+// rule the "win" token matches the "win" inside "darwin" — on Windows that hands the user a
+// Mach-O binary. Arch tokens stay plain substrings on purpose: those do get fused into names
+// like "linux64".
+function hasOsToken(name, token) {
+  for (let from = 0; ; ) {
+    const at = name.indexOf(token, from);
+    if (at === -1) return false;
+    if (at === 0 || !/[a-z0-9]/.test(name[at - 1])) return true;
+    from = at + 1;
+  }
+}
+
+function pickAsset(assets, host = { platform: process.platform, arch: process.arch }) {
+  const { arch: archTokens, os: osTokens } = platformTokens(host.platform, host.arch);
   const downloadable = assets.filter((asset) => {
     const name = asset.name.toLowerCase();
     if (SKIP_ASSET_TOKENS.some((token) => name.includes(token))) return false;
@@ -197,12 +212,12 @@ function pickAsset(assets) {
     const name = asset.name.toLowerCase();
     return (
       archTokens.some((token) => name.includes(token)) &&
-      osTokens.some((token) => name.includes(token))
+      osTokens.some((token) => hasOsToken(name, token))
     );
   });
   if (matching.length === 0) {
     die(
-      `no release asset for ${process.platform}/${process.arch}.\n` +
+      `no release asset for ${host.platform}/${host.arch}.\n` +
         `available: ${assets.map((a) => a.name).join(", ") || "(none)"}`,
       1
     );
@@ -670,6 +685,7 @@ module.exports = {
   parseSource,
   sanitize,
   platformTokens,
+  hasOsToken,
   pickAsset,
   pickChecksum,
   parseDigest,
