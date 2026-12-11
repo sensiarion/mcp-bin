@@ -11,7 +11,7 @@ const mb = require("../bin/mcp-bin.js");
 const CLI = path.join(__dirname, "..", "bin", "mcp-bin.js");
 
 function runCli(args, opts = {}) {
-  return spawnSync(process.execPath, [CLI, ...args], {
+  return spawnSync(process.execPath, [...(opts.nodeArgs || []), CLI, ...args], {
     encoding: "utf8",
     input: opts.input || "",
     env: { ...process.env, ...(opts.env || {}) },
@@ -491,6 +491,75 @@ test("cli: gitlab cached binary is found and exec'd", () => {
     );
     assert.equal(r.status, 0);
     assert.match(r.stderr, /GITLAB_OK/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("cli: failed pinned release fetches never launch another cached server", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mb-test-"));
+  try {
+    const repoDir = path.join(dir, "gitlab.example.com--org-releases");
+    writeFakeBin(path.join(repoDir, "vcc-mcp-v0.1.4"), "vcc-mcp", { line: "VCC_FIXTURE" });
+    const mock = path.join(dir, "mock-https.cjs");
+    fs.writeFileSync(mock, `
+      const https = require("node:https");
+      const { EventEmitter } = require("node:events");
+      const { Readable } = require("node:stream");
+      https.get = (url, _options, callback) => {
+        const request = new EventEmitter();
+        request.setTimeout = () => {};
+        queueMicrotask(() => {
+          const failure = process.env.TEST_RELEASE_RESPONSE;
+          if (failure === "network") {
+            request.emit("error", new Error("request timeout"));
+          } else {
+            let body = "invalid json";
+            const links = [];
+            if (failure === "mismatch") body = JSON.stringify({ tag_name: "vcc-mcp-v0.1.4", assets: { links } });
+            if (failure === "missing-tag") body = JSON.stringify({ assets: { links } });
+            if (failure === "asset-error" || failure === "missing-asset") {
+              if (failure === "asset-error") {
+                links.push({ name: "max-mcp-" + process.arch + "-" + process.platform + ".tar.gz", url: "https://gitlab.example.com/assets/binary" });
+              }
+              body = JSON.stringify({ tag_name: "max-mcp-v0.1.2", assets: { links } });
+            }
+            const response = Readable.from([Buffer.from(body)]);
+            response.statusCode = String(url).includes("/assets/") ? 502 : Number(failure) || 200;
+            response.headers = {};
+            callback(response);
+          }
+        });
+        return request;
+      };
+    `);
+    const source = "https://gitlab.example.com/org/releases/-/releases";
+    const run = (tag, response, flags = []) => runCli([...flags, `${source}/${tag}`], {
+      env: { MCP_BIN_DIR: dir, TEST_RELEASE_RESPONSE: response },
+      nodeArgs: ["--require", mock],
+    });
+    for (const [response, detail] of [
+      ["403", /HTTP 403/],
+      ["404", /release not found/],
+      ["500", /HTTP 500/],
+      ["network", /request timeout/],
+      ["malformed", /JSON/],
+      ["mismatch", /received vcc-mcp-v0\.1\.4/],
+      ["missing-tag", /no release tag/],
+      ["missing-asset", /no release asset/],
+      ["asset-error", /HTTP 502/],
+    ]) {
+      const result = run("max-mcp-v0.1.2", response);
+      assert.equal(result.status, 1, result.stderr);
+      assert.match(result.stderr, /max-mcp-v0\.1\.2/);
+      assert.match(result.stderr, detail);
+      assert.doesNotMatch(result.stderr, /VCC_FIXTURE|using cached/);
+    }
+
+    const latest = run("latest", "403", ["--ttl", "0"]);
+    assert.equal(latest.status, 0, latest.stderr);
+    assert.match(latest.stderr, /using cached vcc-mcp-v0\.1\.4/);
+    assert.match(latest.stderr, /VCC_FIXTURE/);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

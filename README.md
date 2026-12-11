@@ -127,7 +127,7 @@ The default is a **no-update policy**: a cached server is reused forever. Move f
 
 - **Pinned `@tag`**: immutable — once cached, runs with **zero network calls**, ever.
 - **`latest` (default)**: if *any* version is cached, the newest cached one runs with **zero network calls**. The release API is contacted only when nothing is cached yet, when `--ttl` says the record is stale, or after `mcp-bin expire`.
-- If the release API is unreachable, the newest already-cached version is used (graceful offline fallback).
+- If the release API is unreachable, `latest` can use its newest cached release. A pinned release requires the exact cached or downloaded version and reports the fetch error when it is unavailable.
 
 Override the cache root with `MCP_BIN_DIR`.
 

@@ -216,10 +216,9 @@ function pickAsset(assets, host = { platform: process.platform, arch: process.ar
     );
   });
   if (matching.length === 0) {
-    die(
+    throw new Error(
       `no release asset for ${host.platform}/${host.arch}.\n` +
-        `available: ${assets.map((a) => a.name).join(", ") || "(none)"}`,
-      1
+        `available: ${assets.map((a) => a.name).join(", ") || "(none)"}`
     );
   }
   // Shortest name = most specific match (e.g. no extra variant suffix).
@@ -411,7 +410,7 @@ async function resolveRelease(
         ? `https://api.github.com/repos/${owner}/${repo}/releases/tags/${encodeURIComponent(pinnedTag)}`
         : `https://api.github.com/repos/${owner}/${repo}/releases/latest`;
       const release = await httpJson(apiUrl);
-      tag = release.tag_name || pinnedTag;
+      tag = release.tag_name;
       assets = release.assets;
     } else {
       const encodedProject = encodeURIComponent(`${owner}/${repo}`);
@@ -420,7 +419,7 @@ async function resolveRelease(
         : `https://${host}/api/v4/projects/${encodedProject}/releases?per_page=1`;
       const raw = await httpJson(apiUrl);
       const release = Array.isArray(raw) ? raw[0] : raw;
-      tag = release?.tag_name || pinnedTag;
+      tag = release?.tag_name;
       // Normalize GitLab links to the same shape GitHub assets use.
       assets = (release?.assets?.links || []).map((link) => ({
         name: link.name,
@@ -438,6 +437,9 @@ async function resolveRelease(
         1
       );
     }
+    if (pinnedTag) {
+      throw new Error(`could not fetch ${owner}/${repo}@${pinnedTag}: ${err.message}`);
+    }
     const newest = newestCached(repoDir);
     if (newest) {
       process.stderr.write(`mcp-bin: ${err.message}; using cached ${newest.tag}\n`);
@@ -446,6 +448,9 @@ async function resolveRelease(
     throw err;
   }
 
+  if (pinnedTag && tag !== pinnedTag) {
+    die(`expected release ${owner}/${repo}@${pinnedTag}, received ${tag || "no release tag"}`, 1);
+  }
   if (!tag || !Array.isArray(assets)) die("release has no tag/assets", 1);
   if (!pinnedTag) {
     fs.mkdirSync(repoDir, { recursive: true });
@@ -661,15 +666,18 @@ async function main() {
   );
   let binPath = resolved.cachedBin;
   if (!binPath) {
-    if (!resolved.assets) die("no assets to download for resolved release", 1);
-    const asset = pickAsset(resolved.assets);
-    const checksum = pickChecksum(resolved.assets, asset.name);
-    binPath = await download(
-      asset,
-      path.join(repoDir, sanitize(resolved.tag)),
-      repo,
-      checksum
-    );
+    try {
+      const asset = pickAsset(resolved.assets || []);
+      const checksum = pickChecksum(resolved.assets, asset.name);
+      binPath = await download(
+        asset,
+        path.join(repoDir, sanitize(resolved.tag)),
+        repo,
+        checksum
+      );
+    } catch (error) {
+      throw new Error(`could not download ${owner}/${repo}@${resolved.tag}: ${error.message}`);
+    }
   }
   linkLatestBin(repoDir, binPath);
   execServer(binPath, forward);
