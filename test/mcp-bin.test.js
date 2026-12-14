@@ -648,3 +648,67 @@ test("cli: launching a cached server also drops it in <root>/bin", () => {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("cli: GitLab 403 searches only for the pinned tag and checks the chosen asset", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mb-test-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const mock = path.join(dir, "gitlab.cjs");
+  fs.writeFileSync(mock, `
+    const { Readable } = require("node:stream");
+    const { EventEmitter } = require("node:events");
+    const base = "https://gitlab.example.com/api/v4/projects/org%2Freleases/releases";
+    const tag = "tool-v1";
+    const name = "tool-" + process.platform + "-" + process.arch;
+    const links = [
+      { name, url: "https://gitlab.example.com/tool" },
+      { name: name + ".sha256", url: "https://gitlab.example.com/sum" },
+    ];
+    require("node:https").get = (url, opts, callback) => {
+      const mode = process.env.TEST_MODE;
+      const response = (statusCode, body) => {
+        const stream = Readable.from([Buffer.from(body)]);
+        queueMicrotask(() => callback(Object.assign(stream, { statusCode, headers: {} })));
+        return Object.assign(new EventEmitter(), { setTimeout() {} });
+      };
+      if (url === base + "/" + tag) return response(mode === "busy" ? 429 : 403, "");
+      if (url === base + "?per_page=100&page=1") {
+        if (mode === "malformed") return response(200, "{}");
+        const other = { tag_name: "tool-v10", assets: { links } };
+        return response(200, JSON.stringify(Array(100).fill(other)));
+      }
+      if (url === base + "?per_page=100&page=2") {
+        if (mode === "error") return response(502, "");
+        const page = mode === "missing" ? [] : [{ tag_name: tag, assets: { links } }];
+        return response(200, JSON.stringify(page));
+      }
+      const script = "#!/bin/sh\\necho exact-version\\n";
+      if (url === "https://gitlab.example.com/tool") return response(200, script);
+      if (url === "https://gitlab.example.com/sum") {
+        const digest = require("node:crypto").createHash("sha256").update(script).digest("hex");
+        return response(200, mode === "checksum" ? "0".repeat(64) : digest);
+      }
+      throw new Error("Unexpected request " + url);
+    };
+  `);
+  const run = (mode) => runCli(["https://gitlab.example.com/org/releases/-/releases/tool-v1"], {
+    nodeArgs: ["--require", mock],
+    env: { MCP_BIN_DIR: dir, TEST_MODE: mode, TMPDIR: dir, TEMP: dir, TMP: dir },
+  });
+  for (const [mode, reason] of [
+    ["checksum", /sha256 mismatch/],
+    ["missing", /release not found/],
+    ["malformed", /invalid GitLab release list/],
+    ["error", /HTTP 502/],
+    ["busy", /HTTP 429/],
+  ]) {
+    const result = run(mode);
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, reason);
+    assert.equal(fs.existsSync(path.join(dir, "gitlab.example.com--org-releases", "tool-v1")), false);
+  }
+  if (process.platform !== "win32") {
+    const result = run("valid");
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout.trim(), "exact-version");
+  }
+});

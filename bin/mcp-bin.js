@@ -378,6 +378,31 @@ function newestCached(repoDir) {
   return null;
 }
 
+async function gitlabRelease(base, tag) {
+  const url = tag ? `${base}/${encodeURIComponent(tag)}` : `${base}?per_page=1`;
+  try {
+    const raw = await httpJson(url);
+    return Array.isArray(raw) ? raw[0] : raw;
+  } catch (error) {
+    if (!tag || error.status !== 403) throw error;
+  }
+
+  // GitLab can expose public releases but forbid tag lookup when the
+  // repository is members-only. Never substitute another product or version.
+  const perPage = 100;
+  // Bound requests even if a proxy ignores the page parameter.
+  for (let page = 1; page <= 100; page++) {
+    const releases = await httpJson(`${base}?per_page=${perPage}&page=${page}`);
+    if (!Array.isArray(releases)) throw new Error("invalid GitLab release list");
+    const release = releases.find((entry) => entry?.tag_name === tag);
+    if (release) return release;
+    if (releases.length < perPage) {
+      throw new Error("release not found in the public GitLab release list");
+    }
+  }
+  throw new Error("GitLab release search exceeded 100 pages");
+}
+
 async function resolveRelease(
   owner,
   repo,
@@ -414,11 +439,8 @@ async function resolveRelease(
       assets = release.assets;
     } else {
       const encodedProject = encodeURIComponent(`${owner}/${repo}`);
-      const apiUrl = pinnedTag
-        ? `https://${host}/api/v4/projects/${encodedProject}/releases/${encodeURIComponent(pinnedTag)}`
-        : `https://${host}/api/v4/projects/${encodedProject}/releases?per_page=1`;
-      const raw = await httpJson(apiUrl);
-      const release = Array.isArray(raw) ? raw[0] : raw;
+      const base = `https://${host}/api/v4/projects/${encodedProject}/releases`;
+      const release = await gitlabRelease(base, pinnedTag);
       tag = release?.tag_name;
       // Normalize GitLab links to the same shape GitHub assets use.
       assets = (release?.assets?.links || []).map((link) => ({
